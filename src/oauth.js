@@ -22,6 +22,9 @@ const RATE_MAX = 40;
 
 const rand = (bytes = 32) => crypto.randomBytes(bytes).toString("base64url");
 const sha256b64url = (s) => crypto.createHash("sha256").update(s).digest("base64url");
+// Tokens are stored under this, never as themselves. Hex, so a key that is not 64 hex chars is an entry saved before hashing.
+const tokenKey = (token) => crypto.createHash("sha256").update(String(token ?? "")).digest("hex");
+const isTokenKey = (k) => /^[0-9a-f]{64}$/.test(k);
 const safeEq = (a, b) => {
   const ba = Buffer.from(String(a ?? ""));
   const bb = Buffer.from(String(b ?? ""));
@@ -50,10 +53,12 @@ function loadStore() {
   try {
     p = JSON.parse(fs.readFileSync(OAUTH_FILE, "utf8"));
   } catch {}
-  return { clients: lookup(p.clients), sessions: lookup(p.sessions), tokens: lookup(p.tokens), refreshes: lookup(p.refreshes) };
+  const hashed = (saved = {}) => lookup(Object.fromEntries(Object.entries(saved).map(([k, v]) => [isTokenKey(k) ? k : tokenKey(k), v])));
+  const plain = [p.tokens, p.refreshes].some((m) => Object.keys(m ?? {}).some((k) => !isTokenKey(k)));
+  return { plain, clients: lookup(p.clients), sessions: lookup(p.sessions), tokens: hashed(p.tokens), refreshes: hashed(p.refreshes) };
 }
 
-const store = loadStore();
+const { plain: hadPlainTokens, ...store } = loadStore();
 
 const STATIC_SESSION_ID = "local";
 
@@ -75,6 +80,11 @@ function saveStore() {
   }
   atomicWriteJson(OAUTH_FILE, store);
 }
+
+if (hadPlainTokens) saveStore();
+
+// Evicting a refresh token would let the sweep above delete that user's linked store accounts, so a full table refuses newcomers.
+const signInsFull = (now = Date.now()) => Object.values(store.refreshes).filter((r) => now <= r.expiresAt).length >= MAX_STORED;
 
 const flows = new Map();
 const codes = new Map();
@@ -343,10 +353,10 @@ export function createConnectLink(sessionId, req) {
 }
 
 export function lookupAccessToken(token, req) {
-  const rec = store.tokens[token];
+  const rec = store.tokens[tokenKey(token)];
   if (!rec) return null;
   if (Date.now() > rec.expiresAt) {
-    delete store.tokens[token];
+    delete store.tokens[tokenKey(token)];
     saveStore();
     return null;
   }
@@ -703,27 +713,31 @@ export async function handleOAuthRequest(req, res, url) {
           return true;
         }
 
+        if (signInsFull()) {
+          sendJson(req, res, 503, { error: "temporarily_unavailable", error_description: "Sign-ins are full" });
+          return true;
+        }
         const sessionId = "s_" + rand(18);
         const access_token = rand(32);
         const refresh_token = rand(32);
         const now = Date.now();
         store.sessions[sessionId] = rec.session;
-        store.tokens[access_token] = { sessionId, clientId, scope: rec.scope, expiresAt: now + ACCESS_TTL_SEC * 1000 };
-        store.refreshes[refresh_token] = { sessionId, clientId, scope: rec.scope, expiresAt: now + REFRESH_TTL_SEC * 1000 };
+        store.tokens[tokenKey(access_token)] = { sessionId, clientId, scope: rec.scope, expiresAt: now + ACCESS_TTL_SEC * 1000 };
+        store.refreshes[tokenKey(refresh_token)] = { sessionId, clientId, scope: rec.scope, expiresAt: now + REFRESH_TTL_SEC * 1000 };
         saveStore();
         sendJson(req, res, 200, { access_token, token_type: "Bearer", expires_in: ACCESS_TTL_SEC, refresh_token, scope: rec.scope });
         return true;
       }
 
       if (params.grant_type === "refresh_token") {
-        const rec = store.refreshes[params.refresh_token];
+        const rec = store.refreshes[tokenKey(params.refresh_token)];
         if (!rec || Date.now() > rec.expiresAt || rec.clientId !== clientId) {
           sendJson(req, res, 400, { error: "invalid_grant" });
           return true;
         }
         for (const [k, v] of Object.entries(store.tokens)) if (v.sessionId === rec.sessionId) delete store.tokens[k];
         const access_token = rand(32);
-        store.tokens[access_token] = { sessionId: rec.sessionId, clientId, scope: rec.scope, expiresAt: Date.now() + ACCESS_TTL_SEC * 1000 };
+        store.tokens[tokenKey(access_token)] = { sessionId: rec.sessionId, clientId, scope: rec.scope, expiresAt: Date.now() + ACCESS_TTL_SEC * 1000 };
         saveStore();
         sendJson(req, res, 200, { access_token, token_type: "Bearer", expires_in: ACCESS_TTL_SEC, refresh_token: params.refresh_token, scope: rec.scope });
         return true;

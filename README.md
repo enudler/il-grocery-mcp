@@ -137,6 +137,8 @@ In HTTP mode (Docker) the variables marked "`stdio` mode only" are ignored (`RAM
 - **It never pays.** No tool places or pays for an order: checkout is always a link you open yourself. Cart changes, booking a delivery slot and opening an order for editing do change your account, so keep your MCP client asking before it runs them.
 - **Where your logins live.** Store tokens and cookies are saved in `oauth.json` in the data directory (mode `0600`), unencrypted. Protect that volume like a password file.
 - **Guest sign-in is open.** In HTTP mode anyone who can reach the server can register an OAuth client and continue as a guest for price comparison. Sign-up, sign-in, token and store-linking requests are limited to 40 per 10 minutes per caller address; behind a reverse proxy that is the proxy itself unless `CLIENT_IP_HEADER` is set. A one-time store-linking link stops working after 5 failed attempts. Put your own access control in front if you don't want that.
+- **Tokens are stored hashed.** `oauth.json` holds SHA-256 hashes of access and refresh tokens, not the tokens. Linked store logins in that file are still readable by anyone who can read it.
+- **Full tables refuse newcomers.** At 200 registered clients or 2,000 live sign-ins, new ones get 503 until entries expire; nobody already signed in is pushed out.
 - **One shared session for the static token.** Every caller that uses `MCP_AUTH_TOKEN` acts on the same saved store accounts. Give it only to your own gateway, and send it as an `Authorization: Bearer` header; the `/mcp/<token>` path form ends up in proxy logs.
 - **Text from stores is untrusted.** Product names and store messages are passed to the model as they are.
 

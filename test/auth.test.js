@@ -142,3 +142,18 @@ test("the token store is capped by dropping what expires soonest", async () => {
   dropSoonestToExpire(map, 5);
   assert.equal(Object.keys(map).length, 2);
 });
+
+test("a token file from before hashing keeps working and is rewritten without the tokens", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "grocery-old-"));
+  const file = path.join(dir, "oauth.json");
+  const live = { sessionId: "s1", clientId: "c1", scope: "mcp", expiresAt: Date.now() + 60_000 };
+  fs.writeFileSync(file, JSON.stringify({ clients: {}, sessions: { s1: { linked: true } }, tokens: { "old-access-token": live }, refreshes: { "old-refresh-token": live } }));
+  const oauthPath = fileURLToPath(new URL("../src/oauth.js", import.meta.url));
+  const script = `const o = await import(${JSON.stringify(oauthPath)}); process.stdout.write(JSON.stringify(o.lookupAccessToken("old-access-token", { headers: {} })?.data ?? null));`;
+  const run = () => execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, GROCERY_DATA_DIR: dir }, encoding: "utf8" });
+  assert.equal(run(), '{"linked":true}');
+  assert.doesNotMatch(fs.readFileSync(file, "utf8"), /old-(access|refresh)-token/);
+  assert.equal(run(), '{"linked":true}');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
