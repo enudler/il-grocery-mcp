@@ -15,6 +15,8 @@ const CODE_TTL_MS = 5 * 60 * 1000;
 const CONNECT_TTL_MS = 15 * 60 * 1000;
 const MAX_EPHEMERAL = 500;
 const MAX_STORED = 2000;
+const MAX_CLIENTS = 200;
+const MAX_CONNECT_ATTEMPTS = 5;
 const RATE_WINDOW_MS = 10 * 60 * 1000;
 const RATE_MAX = 40;
 
@@ -93,7 +95,8 @@ const hits = new Map();
 
 /** True when this caller has used up its share of sign-up / sign-in requests for the window. */
 export function rateLimited(req, now = Date.now()) {
-  const ip = String(req.headers?.["cf-connecting-ip"] || req.headers?.["x-forwarded-for"] || req.socket?.remoteAddress || "").split(",")[0].trim();
+  const trusted = (process.env.CLIENT_IP_HEADER || "").toLowerCase();
+  const ip = String((trusted && req.headers?.[trusted]) || req.socket?.remoteAddress || "").split(",")[0].trim();
   let rec = hits.get(ip);
   if (!rec || now > rec.resetAt) {
     capMap(hits);
@@ -165,18 +168,21 @@ function readRawBody(req, limit = 64 * 1024) {
   });
 }
 
-async function readParams(req) {
-  const raw = await readRawBody(req);
-  const ct = (req.headers["content-type"] || "").toLowerCase();
-  if (ct.includes("application/json")) {
-    try {
-      return raw ? JSON.parse(raw) : {};
-    } catch {
-      throw new HttpError(400, "Invalid JSON body");
-    }
+export async function readJson(req, limit) {
+  const raw = await readRawBody(req, limit);
+  if (!raw) return undefined;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new HttpError(400, "Invalid JSON body");
   }
+}
+
+async function readParams(req) {
+  const ct = (req.headers["content-type"] || "").toLowerCase();
+  if (ct.includes("application/json")) return (await readJson(req)) ?? {};
   const out = {};
-  for (const [k, v] of new URLSearchParams(raw)) out[k] = v;
+  for (const [k, v] of new URLSearchParams(await readRawBody(req))) out[k] = v;
   return out;
 }
 
@@ -332,7 +338,7 @@ export function createConnectLink(sessionId, req) {
   pruneEphemeral();
   capMap(connectTokens);
   const tok = rand(24);
-  connectTokens.set(tok, { sessionId, expiresAt: Date.now() + CONNECT_TTL_MS });
+  connectTokens.set(tok, { sessionId, attempts: 0, expiresAt: Date.now() + CONNECT_TTL_MS });
   return `${getIssuer(req)}/connect?t=${tok}`;
 }
 
@@ -458,7 +464,9 @@ export async function handleOAuthRequest(req, res, url) {
       return true;
     }
 
-    if ((url.pathname === "/register" || url.pathname.startsWith("/authorize")) && rateLimited(req)) {
+    const limitedPath =
+      url.pathname === "/register" || url.pathname === "/token" || url.pathname.startsWith("/authorize") || (url.pathname === "/connect" && req.method === "POST");
+    if (limitedPath && rateLimited(req)) {
       res.writeHead(429, { "Retry-After": String(RATE_WINDOW_MS / 1000), ...corsHeaders() });
       res.end("Too many requests, try again later.");
       return true;
@@ -495,6 +503,8 @@ export async function handleOAuthRequest(req, res, url) {
         sendHtml(res, 400, "<h1>Link expired</h1><p>Ask your assistant to try the cart tool again for a fresh link.</p>");
         return true;
       }
+      // Counted before the store login, so parallel submits cannot outrun the cap.
+      if (++entry.attempts >= MAX_CONNECT_ATTEMPTS) connectTokens.delete(tok);
       const sess = store.sessions[entry.sessionId] ?? (store.sessions[entry.sessionId] = {});
       try {
         await linkStoreCredentials(params, sess, { requireAtLeastOne: true });
@@ -545,10 +555,17 @@ export async function handleOAuthRequest(req, res, url) {
         token_endpoint_auth_method: authMethod,
         client_id_issued_at: Math.floor(Date.now() / 1000),
       };
-      const clientIds = Object.keys(store.clients);
-      if (clientIds.length >= 200) {
-        const oldest = clientIds.sort((a, b) => (store.clients[a].client_id_issued_at ?? 0) - (store.clients[b].client_id_issued_at ?? 0))[0];
-        if (oldest) delete store.clients[oldest];
+      if (Object.keys(store.clients).length >= MAX_CLIENTS) {
+        const now = Date.now();
+        const inUse = new Set(Object.values(store.refreshes).filter((r) => now <= r.expiresAt).map((r) => r.clientId));
+        const idle = Object.values(store.clients)
+          .filter((c) => !inUse.has(c.client_id))
+          .sort((a, b) => (a.client_id_issued_at ?? 0) - (b.client_id_issued_at ?? 0))[0];
+        if (!idle) {
+          sendJson(req, res, 503, { error: "temporarily_unavailable", error_description: "Client registration is full" });
+          return true;
+        }
+        delete store.clients[idle.client_id];
       }
       store.clients[client_id] = record;
       saveStore();
@@ -588,7 +605,6 @@ export async function handleOAuthRequest(req, res, url) {
           action: "/authorize/complete",
           hiddenName: "flow_id",
           hiddenVal: flowId,
-          issuer,
           heading: "Israeli Grocery MCP",
           sub: `Connect <strong>${esc(client.client_name)}</strong> (it returns to <strong>${esc(new URL(redirectUri).host)}</strong>) to compare prices &amp; promos across Israeli supermarkets. You can link store accounts now or anytime later from chat.`,
           showGuestButton: true,
@@ -682,7 +698,7 @@ export async function handleOAuthRequest(req, res, url) {
           sendJson(req, res, 400, { error: "invalid_grant" });
           return true;
         }
-        if ((rec.codeChallenge || !client.client_secret) && (!params.code_verifier || !rec.codeChallenge || !safeEq(sha256b64url(params.code_verifier), rec.codeChallenge))) {
+        if ((rec.codeChallenge || !client.client_secret) && (!params.code_verifier || !rec.codeChallenge || !safeEq(sha256b64url(String(params.code_verifier)), rec.codeChallenge))) {
           sendJson(req, res, 400, { error: "invalid_grant", error_description: "PKCE verification failed" });
           return true;
         }
@@ -705,6 +721,7 @@ export async function handleOAuthRequest(req, res, url) {
           sendJson(req, res, 400, { error: "invalid_grant" });
           return true;
         }
+        for (const [k, v] of Object.entries(store.tokens)) if (v.sessionId === rec.sessionId) delete store.tokens[k];
         const access_token = rand(32);
         store.tokens[access_token] = { sessionId: rec.sessionId, clientId, scope: rec.scope, expiresAt: Date.now() + ACCESS_TTL_SEC * 1000 };
         saveStore();

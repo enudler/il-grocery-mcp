@@ -4,7 +4,7 @@
 
 An [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) server for comparing supermarket prices, promotions & coupons across **8 Israeli online delivery supermarket chains** using Israel's official Food Price Transparency XML feeds (`StoreType=2` online hubs) — optimized to **pay less and get groceries quickly**, with **OAuth 2.1** per-user login, order history, delivery slots, saved weekly staples, and cart management.
 
-## Feature Matrix (8 Online Delivery Chains + Live Catalog Tools)
+## Feature Matrix (8 Price-Feed Chains + 2 Live-Only Stores)
 
 | Chain | Online XML Prices & Promos | Live Search / Stock | Delivery Slots / Branches | Order History | Cart (View / Fill / Edit / Clear) |
 | --- | :---: | :---: | :---: | :---: | :---: |
@@ -22,7 +22,7 @@ An [MCP (Model Context Protocol)](https://modelcontextprotocol.io/) server for c
 ## What It Does
 
 1. **8-Chain Online Delivery Price & Promo Comparison (no login required):**
-   - Automatically downloads official daily `PriceFull`, `PromoFull`, and `StoresFull` XML feeds at **01:00 Israel time (`Asia/Jerusalem`)** for all 8 online delivery chains — pinning dedicated `StoreType=2` online fulfillment hubs and hard-excluding Eilat (VAT-free) and physical-only branches.
+   - Automatically downloads official daily `PriceFull`, `PromoFull`, and `StoresFull` XML feeds at **01:00 Israel time (`Asia/Jerusalem`)** for all 8 online delivery chains (HTTP mode only; in `stdio` mode run `grocery_sync_prices` or `npm run sync`) — pinning dedicated `StoreType=2` online fulfillment hubs and hard-excluding Eilat (VAT-free) and physical-only branches.
    - **Online-vs-online accuracy:** parses `StoresFull` to pin dedicated online fulfillment hubs (`StoreType=2`), hard-excludes Eilat (VAT-free) branches, separates `online` vs. `in_store` channels (`priceSource: online_xml | live_api | in_store_fallback`), filters expired promos in `Asia/Jerusalem` time, and excludes personal/employee/branch-local coupons by default (`includeCoupons: false`).
    - **Smart savings engine:** calculates true landed cost (`basket + delivery fee`), apples-to-apples `commonItemsTotal` / `commonItemsLandedTotal`, strips brand names to find cheaper equivalent/private-label swaps (with strict ±30% size/multipack and cross-category guardrails), surfaces **stock-up bundle tips** (`3 ב-18`, `השני ב-50%`), and alerts you when splitting across 2 delivery stores saves ≥₪25 net of delivery fees.
    - **Express vs. standard speed:** compares **Wolt Market** (20–40 min) and **AM:PM** (30–60 min) directly against standard supermarkets so you immediately see the exact speed premium.
@@ -71,6 +71,8 @@ docker compose up -d
 
 *(Or run `docker compose up -d --build` to build locally from source.)*
 
+The container serves plain HTTP on `127.0.0.1:3000`. Put your own HTTPS reverse proxy in front of it, set `PUBLIC_URL` to the proxy's address, and set `CLIENT_IP_HEADER` to the header the proxy fills with the caller's address.
+
 Point Gemini Connected Apps (or any OAuth-capable MCP client) at `https://grocery.example.com/mcp`. On first connect, a browser popup lets each user either:
 - **Connect as Guest (1 click)** for 8-chain online price, promo & coupon comparison, or
 - **Link their own Shufersal, Rami Levy, Hazi Hinam, Tiv Taam, or Freshmarket account** (isolated to their own OAuth token) for order history, delivery slots, and live cart management.
@@ -82,7 +84,7 @@ Point Gemini Connected Apps (or any OAuth-capable MCP client) at `https://grocer
 | Tool | Description |
 | --- | --- |
 | `grocery_plan_shop` | **Flagship planner ("pay less & get quickly"):** compares online delivery chains (`channel: "online"`, incl. express Wolt Market), landed cost (`basket + delivery fee`), swap savings, stock-up promo tips, split-basket alerts, and live slots/branches in one call. |
-| `grocery_sync_prices` | Fetch and index the latest official `PriceFull` + `PromoFull` + `StoresFull` XML feeds for all 8 online chains (auto-runs daily at 01:00 Israel time, excluding Eilat VAT-free branches). |
+| `grocery_sync_prices` | Fetch and index the latest official `PriceFull` + `PromoFull` + `StoresFull` XML feeds for all 8 online chains (auto-runs daily at 01:00 Israel time in HTTP mode, excluding Eilat VAT-free branches). |
 | `grocery_sync_status` | Show `buildSha`, `startedAt`, last sync time, true `storeId`, `subChainId`, `storeName`, `channel`, `priceSource`, and indexed item/promo counts per chain. |
 | `grocery_search` | Relevance-ranked search across all 8 online chains with unit prices, weighted flags, and active promotions (`includeCoupons: false` by default). |
 | `grocery_compare_basket` | Compare a full shopping list across chains (`exact` or `cheapest_alternative`, default `channel: "online"` & `deliveryOnly: true`, `includeLiveRamiLevy`, `compact`, `commonItemsTotal`/`commonItemsLandedTotal`, stock-up tips, split-basket alerts). |
@@ -113,6 +115,7 @@ Point Gemini Connected Apps (or any OAuth-capable MCP client) at `https://grocer
 | `PORT` | `3000` | HTTP port (when `MCP_TRANSPORT=http`). |
 | `PUBLIC_URL` | *(none)* | The server's public address in HTTP mode, e.g. `https://grocery.example.com`. Without it, OAuth links are built from the request's `Host` / `X-Forwarded-Host` headers. |
 | `MCP_AUTH_TOKEN` | *(optional)* | Static bearer/path token (min 16 chars) for HTTP mode. All callers using it share one saved session, so store accounts linked through the connect link persist across restarts. |
+| `CLIENT_IP_HEADER` | *(none)* | Header your reverse proxy sets with the caller's address (e.g. `cf-connecting-ip`, `x-real-ip`), used for rate limiting. Without it the socket address is used, so everyone behind one proxy counts as one caller. Name only a header the proxy overwrites. |
 | `GROCERY_DATA_DIR` | `~/.il-grocery-mcp` | Directory for `prices.sqlite` (`/data` in Docker). |
 | `RAMI_LEVY_API_KEY` | *(optional)* | `stdio` mode only. Bearer token from a logged-in `rami-levy.co.il` session (only needed for cart tools). |
 | `RAMI_LEVY_ECOM_TOKEN` | *(optional)* | `stdio` mode only. `ecomtoken` header from `rami-levy.co.il` (only needed for cart tools). |
@@ -120,11 +123,11 @@ Point Gemini Connected Apps (or any OAuth-capable MCP client) at `https://grocer
 | `RAMI_LEVY_STORE_ID` | *(optional)* | Override Rami Levy fulfillment store ID (otherwise resolved from your account address, falling back to `331`). |
 | `SHUFERSAL_COOKIE` | *(optional)* | `stdio` mode only. Session cookie from `shufersal.co.il/online/he` (only needed for Shufersal cart tools). |
 | `SHUFERSAL_CSRF_TOKEN` | *(optional)* | `stdio` mode only. CSRF token from Shufersal Online (only needed to add to Shufersal cart). |
-| `SYNC_HOUR_IL` | `1` | Daily auto-sync hour in Israel time (`Asia/Jerusalem`, `0`–`23`, or `off` to disable). |
+| `SYNC_HOUR_IL` | `1` | HTTP mode only. Daily auto-sync hour in Israel time (`Asia/Jerusalem`, `0`–`23`, or `off` to disable). |
 | `WOLT_MARKET_VENUE_SLUG` | *(none)* | The Wolt Market venue for live search: the last part of its `wolt.com` URL. Without it, pass `store` to `grocery_live_search`. |
 | `TIV_TAAM_BRANCH_ID`, `FRESHMARKET_BRANCH_ID` | `943`, `2792` | Branch used before an account or city picks one. |
 
-In HTTP mode (Docker) the store variables above are ignored: each user links a store account in the browser, through the sign-in page or the one-time link a cart tool returns.
+In HTTP mode (Docker) the variables marked "`stdio` mode only" are ignored (`RAMI_LEVY_STORE_ID` and the branch ids still apply): each user links a store account in the browser, through the sign-in page or the one-time link a cart tool returns.
 
 ---
 
@@ -133,7 +136,7 @@ In HTTP mode (Docker) the store variables above are ignored: each user links a s
 - **Unofficial.** Not affiliated with any supermarket chain. Prices come from the official transparency feeds; carts, orders and slots go through each store's own site with the account you link.
 - **It never pays.** No tool places or pays for an order: checkout is always a link you open yourself. Cart changes, booking a delivery slot and opening an order for editing do change your account, so keep your MCP client asking before it runs them.
 - **Where your logins live.** Store tokens and cookies are saved in `oauth.json` in the data directory (mode `0600`), unencrypted. Protect that volume like a password file.
-- **Guest sign-in is open.** In HTTP mode anyone who can reach the server can register an OAuth client and continue as a guest for price comparison. Sign-up and sign-in requests are rate-limited per caller. Put your own access control in front if you don't want that.
+- **Guest sign-in is open.** In HTTP mode anyone who can reach the server can register an OAuth client and continue as a guest for price comparison. Sign-up, sign-in, token and store-linking requests are limited to 40 per 10 minutes per caller address; behind a reverse proxy that is the proxy itself unless `CLIENT_IP_HEADER` is set. A one-time store-linking link stops working after 5 failed attempts. Put your own access control in front if you don't want that.
 - **One shared session for the static token.** Every caller that uses `MCP_AUTH_TOKEN` acts on the same saved store accounts. Give it only to your own gateway, and send it as an `Authorization: Bearer` header; the `/mcp/<token>` path form ends up in proxy logs.
 - **Text from stores is untrusted.** Product names and store messages are passed to the model as they are.
 

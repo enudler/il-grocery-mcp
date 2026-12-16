@@ -305,6 +305,8 @@ export async function getSelfpointOrderDetails(chain, orderId) {
   };
 }
 
+const COUPON_FIELDS = ["id", "code", "title", "description", "value", "discount", "discountType", "minPurchase", "startDate", "endDate", "expirationDate", "isActive", "isUsed"];
+
 export async function getSelfpointCoupons(chain) {
   const cfg = cfgFor(chain);
   const auth = getAuth(chain);
@@ -315,7 +317,12 @@ export async function getSelfpointCoupons(chain) {
     `/v2/retailers/${cfg.retailerId}/branches/${bid}/users/${encodeURIComponent(auth.userId)}/coupons`,
   );
   const list = json?.coupons ?? (Array.isArray(json) ? json : []);
-  return { chain, count: list.length, coupons: list };
+  // ponytail: field names are unverified against a real response; widen COUPON_FIELDS if a coupon comes back bare.
+  const coupons = list.map((c) => ({
+    name: extractSpName(c),
+    ...Object.fromEntries(COUPON_FIELDS.filter((k) => c?.[k] != null && typeof c[k] !== "object").map((k) => [k, c[k]])),
+  }));
+  return { chain, count: coupons.length, coupons };
 }
 
 function formatSelfpointCart(chain, cfg, cart) {

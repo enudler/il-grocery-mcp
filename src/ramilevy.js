@@ -1,4 +1,4 @@
-import { getUserSession, getConnectLink } from "./session.js";
+import { getUserSession, getConnectLink, getSessionId } from "./session.js";
 import { detectProteinFamily, normalizeText } from "./db.js";
 
 const CATALOG_URL = "https://www.rami-levy.co.il/api/catalog";
@@ -104,11 +104,12 @@ const CUSTOMER_CACHE_TTL_MS = 5 * 60_000;
 async function getCachedRamiLevyCustomer() {
   const customerId = getCustomerIdFromSession();
   if (!customerId) return null;
-  const cached = customerCache.get(String(customerId));
+  const cacheKey = `${getSessionId()}:${customerId}`;
+  const cached = customerCache.get(cacheKey);
   if (cached && Date.now() - cached.at < CUSTOMER_CACHE_TTL_MS) return cached.data;
   try {
     const data = await loadRamiLevyCustomer();
-    customerCache.set(String(customerId), { at: Date.now(), data });
+    customerCache.set(cacheKey, { at: Date.now(), data });
     return data;
   } catch {
     return null;
@@ -648,7 +649,7 @@ export async function selectRamiLevyDeliverySlot(slotCode) {
   });
   const saved = res?.data?.data ?? res?.data ?? null;
   if (!saved?.id && res?.data?.success === false) {
-    throw new Error(`Rami Levy rejected delivery slot ${slotCode}: ${JSON.stringify(res?.data ?? res).slice(0, 200)}`);
+    throw new Error(`Rami Levy rejected delivery slot ${slotCode}: ${String(res?.data?.message ?? res?.message ?? "no reason given").slice(0, 120)}`);
   }
   return {
     chain: "rami_levy",

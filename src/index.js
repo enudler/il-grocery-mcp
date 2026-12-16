@@ -1186,7 +1186,7 @@ export function createServer() {
   return server;
 }
 
-const isMain = Boolean(process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url));
+const isMain = Boolean(process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url));
 if (isMain && process.env.MCP_TRANSPORT === "http") {
   const staticToken = process.env.MCP_AUTH_TOKEN && process.env.MCP_AUTH_TOKEN.length >= 16 ? process.env.MCP_AUTH_TOKEN : null;
   const expectedStatic = staticToken ? Buffer.from(`Bearer ${staticToken}`) : null;
@@ -1197,7 +1197,6 @@ if (isMain && process.env.MCP_TRANSPORT === "http") {
   const faviconPng = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "favicon.png"));
   const MAX_BODY = 1024 * 1024;
 
-  // Auto-sync all 8 chains on startup if DB has < 8 chains, and daily at SYNC_HOUR_IL (default 01:00 Asia/Jerusalem)
   const syncHourRaw = process.env.SYNC_HOUR_IL ?? "1";
   const syncHour = syncHourRaw === "off" || syncHourRaw === "false" ? -1 : Number(syncHourRaw);
   const runBgSync = () => {
@@ -1229,36 +1228,6 @@ if (isMain && process.env.MCP_TRANSPORT === "http") {
       }
     }, 60_000).unref();
   }
-
-  const readJsonBody = (req) =>
-    new Promise((resolve, reject) => {
-      const chunks = [];
-      let size = 0;
-      req.on("data", (c) => {
-        const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
-        size += buf.length;
-        if (size > MAX_BODY) {
-          req.destroy();
-          const err = new Error("Payload too large");
-          err.status = 413;
-          reject(err);
-          return;
-        }
-        chunks.push(buf);
-      });
-      req.on("end", () => {
-        const d = Buffer.concat(chunks).toString("utf8");
-        if (!d) return resolve(undefined);
-        try {
-          resolve(JSON.parse(d));
-        } catch {
-          const err = new Error("Invalid JSON");
-          err.status = 400;
-          reject(err);
-        }
-      });
-      req.on("error", reject);
-    });
 
   http
     .createServer(async (req, res) => {
@@ -1324,7 +1293,7 @@ if (isMain && process.env.MCP_TRANSPORT === "http") {
           }
         }
 
-        const body = req.method === "POST" ? await readJsonBody(req) : undefined;
+        const body = req.method === "POST" ? await oauth.readJson(req, MAX_BODY) : undefined;
         const runMcp = async () => {
           const server = createServer();
           const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });

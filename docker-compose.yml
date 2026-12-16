@@ -6,6 +6,7 @@ services:
     environment:
       PUBLIC_URL: ${PUBLIC_URL:-}
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
+      CLIENT_IP_HEADER: ${CLIENT_IP_HEADER:-}
       SYNC_HOUR_IL: ${SYNC_HOUR_IL:-1}
       WOLT_MARKET_VENUE_SLUG: ${WOLT_MARKET_VENUE_SLUG:-}
     volumes:
