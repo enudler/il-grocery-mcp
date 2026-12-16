@@ -1,0 +1,17 @@
+services:
+  il-grocery-mcp:
+    image: ghcr.io/enudler/il-grocery-mcp:latest
+    build: .
+    restart: unless-stopped
+    environment:
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
+      SYNC_HOUR_IL: ${SYNC_HOUR_IL:-1}
+      WOLT_MARKET_VENUE_SLUG: ${WOLT_MARKET_VENUE_SLUG:-}
+    volumes:
+      - grocery-data:/data
+    ports:
+      - "127.0.0.1:3000:3000"
+
+volumes:
+  grocery-data:

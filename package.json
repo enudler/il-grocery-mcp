@@ -1,0 +1,25 @@
+{
+  "name": "il-grocery-mcp",
+  "version": "0.4.0",
+  "description": "Israeli supermarket MCP server: compare prices and promos across 8 online chains, with OAuth 2.1 sign-in, order history, delivery slots and cart management",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "il-grocery-mcp": "src/index.js"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "start:local": "node src/index.js",
+    "start:server": "MCP_TRANSPORT=http node src/index.js",
+    "sync": "node -e \"import('./src/feeds.js').then(m => m.syncAll()).then(r => console.log(JSON.stringify(r, null, 2)))\"",
+    "test": "GROCERY_DATA_DIR=$(mktemp -d) node --test"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^4.6.7"
+  }
+}

@@ -1,0 +1,1347 @@
+#!/usr/bin/env node
+import http from "node:http";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+import {
+  getDb,
+  getSyncStatus,
+  searchProducts,
+  compareBasket,
+  findCheaperAlternatives,
+  verifyCandidatesStock,
+  findDeals,
+  getUserStaples,
+  upsertUserStaples,
+  removeUserStaples,
+  clearUserStaples,
+  cleanQueryForTextSearch,
+  stripBrands,
+  extractQuerySize,
+  estimateDeliveryFee,
+  isUniversalBarcode,
+  normalizeUnit,
+} from "./db.js";
+import { ALL_CHAINS, syncAll } from "./feeds.js";
+import * as rl from "./ramilevy.js";
+import * as sh from "./shufersal.js";
+import * as sp from "./selfpoint.js";
+import * as vic from "./victory.js";
+import * as hh from "./hazihinam.js";
+import * as wolt from "./wolt.js";
+import * as oauth from "./oauth.js";
+import { runWithUserSession, getSessionId, getUserSession } from "./session.js";
+
+const ChainEnum = z.enum(ALL_CHAINS);
+
+const ok = (data) => ({ content: [{ type: "text", text: typeof data === "string" ? data : JSON.stringify(data, null, 2) }] });
+const fail = (e) => ({ isError: true, content: [{ type: "text", text: String(e?.message ?? e) }] });
+const wrap = (fn) => async (args) => {
+  try {
+    return ok(await fn(args));
+  } catch (e) {
+    return fail(e);
+  }
+};
+
+const parsePositiveIntId = (raw, label) => {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`Invalid ${label} numeric product ID: "${raw}"`);
+  return n;
+};
+
+const getCartForChain = (chain, store) => {
+  if (chain === "shufersal") return sh.getShufersalCart();
+  if (chain === "rami_levy") return rl.getRamiLevyCart(store);
+  if (chain === "hazi_hinam") return hh.getHaziHinamCart();
+  return sp.getSelfpointCart(chain);
+};
+
+async function liveStockVerifier(cand) {
+  const query = cand.barcode && /^\d{7,14}$/.test(String(cand.barcode)) ? String(cand.barcode) : String(cand.name || "");
+  if (!query) return null;
+  const pickMatch = (items) =>
+    (items ?? []).find((x) => cand.barcode && String(x.barcode) === String(cand.barcode)) ?? (items ?? [])[0] ?? null;
+  let match = null;
+  if (cand.chain === "rami_levy") {
+    match = pickMatch((await rl.searchRamiLevyCatalog(query, { limit: 5 })).items);
+  } else if (cand.chain === "shufersal") {
+    match = pickMatch((await sh.searchShufersalOnline(query, { limit: 5 })).items);
+  } else if (cand.chain === "tiv_taam" || cand.chain === "freshmarket") {
+    match = pickMatch((await sp.searchSelfpointCatalog(cand.chain, query, { limit: 5 })).items);
+  } else if (cand.chain === "victory") {
+    match = pickMatch((await vic.searchVictoryOnline(query, { limit: 5 })).items);
+  } else if (cand.chain === "wolt_market") {
+    match = pickMatch((await wolt.searchWoltMarket(query, { limit: 5 })).items);
+  } else if (cand.chain === "hazi_hinam" && getUserSession().hazi_hinam) {
+    match = pickMatch((await hh.searchHaziHinamOnline(query, { limit: 5 })).items);
+  }
+  if (!match) return null;
+  return { inStock: match.inStock ?? "unknown", stockSource: "live_api", rawStockStatus: match.rawStockStatus };
+}
+
+async function applyVerifyStockToComparison(comparison) {
+  const swapEntries = [];
+  for (const row of comparison?.items ?? []) {
+    for (const [chain, cell] of Object.entries(row.perChain ?? {})) {
+      if (cell?.cheaperSwap) swapEntries.push({ cell, chain, swap: cell.cheaperSwap });
+    }
+  }
+  const topSwaps = swapEntries.sort((a, b) => (b.swap.savingsVsChosen ?? 0) - (a.swap.savingsVsChosen ?? 0)).slice(0, 3);
+  if (!topSwaps.length) return comparison;
+  const { verified, filteredOutOfStock } = await verifyCandidatesStock(
+    topSwaps.map((e) => ({ ...e.swap, chain: e.chain })),
+    { maxCheck: 3, concurrency: 3, verifier: liveStockVerifier },
+  );
+  const byKey = new Map(verified.map((v) => [`${v.chain}:${v.barcode}`, v]));
+  const oosKeys = new Set(filteredOutOfStock.map((v) => `${v.chain}:${v.barcode}`));
+  for (const { cell, chain, swap } of topSwaps) {
+    const key = `${chain}:${swap.barcode}`;
+    if (oosKeys.has(key)) {
+      delete cell.cheaperSwap;
+      if (Array.isArray(cell.alternatives)) {
+        cell.alternatives = cell.alternatives.filter((a) => a.barcode !== swap.barcode);
+      }
+    } else if (byKey.has(key)) {
+      const v = byKey.get(key);
+      cell.cheaperSwap = { ...cell.cheaperSwap, inStock: v.inStock, stockSource: v.stockSource };
+    }
+  }
+  if (filteredOutOfStock.length) comparison.filteredOutOfStockSwaps = filteredOutOfStock;
+  return comparison;
+}
+
+const round2 = (n) => Math.round(n * 100) / 100;
+
+/**
+ * Look up 2-3 in-stock same-store alternatives for a missing/OOS cart item,
+ * including multipack -> single-unit fallback for beverages (e.g. 6x1.5L -> 6 x single 1.5L bottle).
+ */
+export async function findSameStoreAlternatives(db, chain, req, { store, limit = 3, liveSearch } = {}) {
+  const rawQuery = String(req.query || "").trim();
+  let resolvedName = req.name ? String(req.name).trim() : "";
+  if (!resolvedName && isUniversalBarcode(rawQuery) && db) {
+    const row = db.prepare("SELECT name FROM prices WHERE barcode = ? LIMIT 1").get(rawQuery);
+    if (row?.name) resolvedName = String(row.name).trim();
+  }
+  const baseText = resolvedName || rawQuery;
+  const cleaned = cleanQueryForTextSearch(baseText);
+  const generic = cleaned ? stripBrands(cleaned) : "";
+
+  const runLive =
+    liveSearch ??
+    (async (q) => {
+      if (chain === "rami_levy") return (await rl.searchRamiLevyCatalog(q, { store, limit: 8 })).items ?? [];
+      if (chain === "hazi_hinam") return (await hh.searchHaziHinamOnline(q, { limit: 8 })).items ?? [];
+      if (chain === "shufersal") return (await sh.searchShufersalOnline(q, { limit: 8 })).items ?? [];
+      if (chain === "tiv_taam" || chain === "freshmarket") return (await sp.searchSelfpointCatalog(chain, q, { limit: 8 })).items ?? [];
+      return [];
+    });
+
+  const alternatives = [];
+  const seen = new Set([rawQuery]);
+  const pushItem = (it, extra = {}) => {
+    const key = String(it.barcode || it.id || it.code || it.name);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    alternatives.push({
+      ...(it.id !== undefined ? { id: it.id } : {}),
+      ...(it.code !== undefined ? { code: it.code } : {}),
+      ...(it.barcode ? { barcode: it.barcode } : {}),
+      name: it.name,
+      price: it.price,
+      inStock: it.inStock,
+      stockSource: it.stockSource ?? "live_api",
+      ...extra,
+    });
+  };
+
+  // Beverage multipack -> single-unit fallback (e.g. 6*1.5L Cola Zero -> 6 x single 1.5L bottle)
+  const parsedSize = extractQuerySize(baseText);
+  if (parsedSize?.isMultipack && parsedSize.packCount >= 2 && parsedSize.kind === "volume") {
+    const singleQuery = baseText
+      .replace(/\b\d+\s*[xX×*]\s*/g, "")
+      .replace(/שישיי?[הת]|שמיניי?[הת]|רביעיי?[הת]|שלישיי?[הת]|מארז/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (singleQuery && singleQuery !== baseText) {
+      try {
+        const singleHits = await runLive(singleQuery);
+        const inStockSingle = singleHits.find(
+          (x) => x.inStock === true && !extractQuerySize(x.name || "")?.isMultipack,
+        );
+        if (inStockSingle && typeof inStockSingle.price === "number") {
+          pushItem(inStockSingle, {
+            singleUnitFallback: true,
+            suggestedQty: parsedSize.packCount,
+            estimatedPackTotal: round2(inStockSingle.price * parsedSize.packCount),
+          });
+        }
+      } catch {
+        // best-effort
+      }
+    }
+  }
+
+  for (const term of [cleaned, generic].filter((t, i, arr) => t && arr.indexOf(t) === i)) {
+    if (alternatives.length >= limit) break;
+    try {
+      const hits = await runLive(term);
+      for (const it of hits) {
+        if (it.inStock !== true) continue;
+        pushItem(it);
+        if (alternatives.length >= limit) break;
+      }
+    } catch {
+      // best-effort
+    }
+  }
+
+  return { resolvedName: resolvedName || null, alternatives: alternatives.slice(0, limit) };
+}
+
+/**
+ * Price basket items live against the user's Rami Levy fulfillment store and merge into a compareBasket result.
+ */
+async function mergeLiveRamiLevyIntoComparison(db, items, comparison, { store } = {}) {
+  let customer = null;
+  if (getUserSession().ramiLevy) {
+    customer = await rl.loadRamiLevyCustomer().catch(() => null);
+  }
+  const { storeId, storeSource } = rl.resolveRamiLevyStore({ paramStore: store, customer });
+  const CONCURRENCY = 4;
+  const liveHits = new Array(items.length).fill(null);
+
+  for (let i = 0; i < items.length; i += CONCURRENCY) {
+    await Promise.all(
+      items.slice(i, i + CONCURRENCY).map(async (req, offset) => {
+        const idx = i + offset;
+        const q = String(req.query || "").trim();
+        if (!q) return;
+        try {
+          const res = await rl.searchRamiLevyCatalog(q, { store: storeId, limit: 5, customer });
+          const exactBc = isUniversalBarcode(q) ? res.items.find((x) => x.barcode === q) : null;
+          const pick = exactBc ?? res.items.find((x) => x.inStock === true) ?? res.items.find((x) => x.inStock !== false) ?? res.items[0] ?? null;
+          liveHits[idx] = pick;
+        } catch {
+          liveHits[idx] = null;
+        }
+      }),
+    );
+  }
+
+  let total = 0;
+  let matched = 0;
+  const missing = [];
+  for (let i = 0; i < items.length; i++) {
+    const req = items[i];
+    const row = comparison.items[i];
+    if (!row) continue;
+    const qty = Number(req.quantity) > 0 ? Number(req.quantity) : 1;
+    const hit = liveHits[i];
+    if (hit && typeof hit.price === "number" && hit.price > 0) {
+      const lineTotal = round2(hit.price * qty);
+      // Normalize unit using canonical SQLite barcode consensus when available, else name-based normalizeUnit
+      const bcMatch = hit.barcode && isUniversalBarcode(hit.barcode) && db ? searchProducts(db, hit.barcode, { limit: 1 })[0] : null;
+      const norm = bcMatch
+        ? {
+            baseKind: bcMatch.baseKind,
+            baseSize: bcMatch.baseSize,
+            unitMeasure: bcMatch.unitMeasure,
+            unitPrice:
+              (bcMatch.baseKind === "weight" || bcMatch.baseKind === "volume") && bcMatch.baseSize > 0
+                ? round2((hit.price / bcMatch.baseSize) * 100)
+                : bcMatch.baseSize > 1
+                  ? round2(hit.price / bcMatch.baseSize)
+                  : hit.price,
+          }
+        : normalizeUnit({ name: hit.name, price: hit.price });
+      row.perChain.rami_levy = {
+        barcode: hit.barcode || String(hit.id || ""),
+        name: hit.name,
+        price: hit.price,
+        unitPrice: norm.unitPrice,
+        unitMeasure: norm.unitMeasure,
+        baseKind: norm.baseKind,
+        baseSize: norm.baseSize,
+        weighted: Boolean(bcMatch?.isWeighted),
+        exactBarcodeMatch: Boolean(isUniversalBarcode(req.query) && hit.barcode === String(req.query).trim()),
+        regularTotal: lineTotal,
+        lineTotal,
+        inStock: hit.inStock ?? "unknown",
+        stockSource: "live_api",
+      };
+      total = round2(total + lineTotal);
+      matched += 1;
+    } else {
+      row.perChain.rami_levy = null;
+      missing.push(req.name || req.query);
+    }
+  }
+
+  const estimatedDeliveryFee = estimateDeliveryFee("rami_levy", total);
+  const landedTotal = round2(total + estimatedDeliveryFee);
+  const existingIdx = comparison.chains.findIndex((c) => c.chain === "rami_levy");
+  const rlEntry = {
+    chain: "rami_levy",
+    storeId,
+    storeSource,
+    subChainId: "",
+    storeName: "רמי לוי אונליין",
+    channel: "online",
+    priceSource: "live_api",
+    isOnlineFeed: true,
+    total,
+    regularTotal: total,
+    promoSavings: 0,
+    matched,
+    missing,
+    commonItemsCount: 0,
+    commonItemsTotal: null,
+    commonItemsLandedTotal: null,
+    onlineDelivery: true,
+    speedTier: "same_or_next_day",
+    typicalSpeed: "Same/next day",
+    estimatedDeliveryFee,
+    landedTotal,
+  };
+  if (existingIdx >= 0) comparison.chains[existingIdx] = rlEntry;
+  else comparison.chains.push(rlEntry);
+
+  // Recompute common-items intersection & rankings
+  const activeChains = comparison.chains.filter((c) => c.matched > 0).map((c) => c.chain);
+  const commonRows = activeChains.length
+    ? comparison.items.filter((row) => activeChains.every((c) => row.perChain[c] !== null && !row.perChain[c].sizeMismatch))
+    : [];
+  comparison.commonItemsCount = commonRows.length;
+  for (const cObj of comparison.chains) {
+    cObj.commonItemsCount = cObj.matched > 0 ? commonRows.length : 0;
+    cObj.commonItemsTotal =
+      commonRows.length > 0 && cObj.matched > 0
+        ? round2(commonRows.reduce((s, r) => s + r.perChain[cObj.chain].lineTotal, 0))
+        : null;
+    cObj.commonItemsLandedTotal =
+      cObj.commonItemsTotal !== null ? round2(cObj.commonItemsTotal + estimateDeliveryFee(cObj.chain, cObj.commonItemsTotal)) : null;
+  }
+  comparison.chains.sort((a, b) => b.matched - a.matched || a.landedTotal - b.landedTotal || a.total - b.total);
+  comparison.bestCoverageChain = comparison.chains[0]?.chain ?? null;
+  comparison.cheapestCommonChain =
+    commonRows.length > 0
+      ? [...comparison.chains]
+          .filter((c) => c.commonItemsLandedTotal !== null)
+          .sort((a, b) => a.commonItemsLandedTotal - b.commonItemsLandedTotal || a.commonItemsTotal - b.commonItemsTotal)[0]?.chain ?? null
+      : null;
+  const maxMatched = comparison.chains[0]?.matched ?? 0;
+  const fullCov = comparison.chains.filter((c) => items.length > 0 && c.matched === items.length);
+  const topCov = comparison.chains.filter((c) => maxMatched > 0 && c.matched === maxMatched);
+  delete comparison.cheapestChainNote;
+  if (fullCov.length >= 2) {
+    comparison.cheapestChain = [...fullCov].sort((a, b) => a.landedTotal - b.landedTotal || a.total - b.total)[0].chain;
+  } else if (topCov.length >= 2) {
+    comparison.cheapestChain = [...topCov].sort((a, b) => a.landedTotal - b.landedTotal || a.total - b.total)[0].chain;
+  } else if (comparison.cheapestCommonChain) {
+    comparison.cheapestChain = comparison.cheapestCommonChain;
+    if (comparison.cheapestCommonChain !== comparison.bestCoverageChain) {
+      comparison.cheapestChainNote = `No two chains share full basket coverage; ranked by lowest commonItemsLandedTotal across ${comparison.commonItemsCount} common items (bestCoverageChain: ${comparison.bestCoverageChain}).`;
+    }
+  }
+  return comparison;
+}
+
+const getOrdersForChain = (chain, limit) => {
+  if (chain === "shufersal") return sh.getShufersalOrders({ limit });
+  if (chain === "rami_levy") return rl.getRamiLevyOrders({ limit });
+  if (chain === "hazi_hinam") return hh.getHaziHinamOrders({ limit });
+  return sp.getSelfpointOrders(chain, { limit });
+};
+
+const getOrderDetailsForChain = (chain, orderId) => {
+  if (chain === "shufersal") return sh.getShufersalOrderDetails(orderId);
+  if (chain === "rami_levy") return rl.getRamiLevyOrderDetails(orderId);
+  if (chain === "hazi_hinam") throw new Error("Hazi Hinam order line-item details are not available via API; use grocery_my_orders for order summaries.");
+  return sp.getSelfpointOrderDetails(chain, orderId);
+};
+
+const DESTRUCTIVE_TOOLS = new Set([
+  "grocery_staples_remove",
+  "grocery_remove_from_cart",
+  "grocery_update_cart_item",
+  "grocery_clear_cart",
+]);
+
+// Both also read, but can change a booked delivery window or an active order.
+const WRITE_TOOLS = new Set(["grocery_fill_cart", "grocery_delivery_slots", "grocery_order_details"]);
+
+const SAFE_WRITE_TOOLS = new Set([
+  "grocery_sync_prices",
+  "grocery_staples_save",
+]);
+
+export function annotationsForTool(name) {
+  if (DESTRUCTIVE_TOOLS.has(name)) {
+    return { readOnlyHint: false, destructiveHint: true, idempotentHint: false };
+  }
+  if (WRITE_TOOLS.has(name)) {
+    return { readOnlyHint: false, destructiveHint: false, idempotentHint: false };
+  }
+  if (SAFE_WRITE_TOOLS.has(name)) {
+    return { readOnlyHint: false, destructiveHint: false, idempotentHint: true };
+  }
+  return { readOnlyHint: true, destructiveHint: false, idempotentHint: true };
+}
+
+const BUILD_SHA = process.env.BUILD_SHA || "dev";
+const STARTED_AT = new Date().toISOString();
+
+export function createServer() {
+  const server = new McpServer({ name: "il-grocery-mcp", version: `0.4.0+${BUILD_SHA}` });
+  const registerTool = server.tool.bind(server);
+  server.tool = (name, description, schema, handler) =>
+    registerTool(name, description, schema, annotationsForTool(name), handler);
+
+  server.tool(
+    "grocery_sync_prices",
+    `Download and index the latest official Israeli PriceFull + PromoFull XML feeds for all ${ALL_CHAINS.length} major chains (${ALL_CHAINS.join(", ")}) into SQLite.`,
+    {
+      chains: z.array(ChainEnum).max(ALL_CHAINS.length).default(ALL_CHAINS),
+    },
+    wrap(({ chains }) => syncAll({ chains })),
+  );
+
+  server.tool(
+    "grocery_sync_status",
+    "Show when each supermarket chain was last synced, plus indexed item/promo counts and server build metadata.",
+    {},
+    wrap(() => ({
+      buildSha: BUILD_SHA,
+      startedAt: STARTED_AT,
+      chains: getSyncStatus(getDb()),
+    })),
+  );
+
+  server.tool(
+    "grocery_search",
+    `Relevance-ranked Israeli grocery search by Hebrew/English name or barcode across all ${ALL_CHAINS.length} synced supermarkets, with unit prices, weighted flags, active promotions, and coupons.`,
+    {
+      query: z.string().min(1).describe("Product name (e.g. 'קוטג תנובה 5%', 'ענבים', 'סלמון') or barcode"),
+      chain: ChainEnum.optional().describe("Optional chain filter"),
+      limit: z.number().int().min(1).max(50).default(15),
+      includeClubPromos: z.boolean().default(false).describe("Include club/credit-card-only promotions"),
+      includeCoupons: z.boolean().default(false).describe("Include app/store coupons (marked isCoupon: true)"),
+    },
+    wrap(({ query, chain, limit, includeClubPromos, includeCoupons }) => {
+      const db = getDb();
+      if (!getSyncStatus(db).length) return "No price data synced yet. Call grocery_sync_prices first.";
+      return searchProducts(db, query, { chain, limit, includeClubPromos, includeCoupons });
+    }),
+  );
+
+  server.tool(
+    "grocery_compare_basket",
+    `Compare a full shopping list across all ${ALL_CHAINS.length} synced Israeli supermarkets. Includes landed cost (basket + estimated delivery fee), common-items totals, stock-up promo tips, split-basket savings alert, exact vs cheapest_alternative mode, promos, coupons, and unit prices.`,
+    {
+      items: z.array(
+        z.object({
+          query: z.string().min(1).describe("Product name or barcode"),
+          quantity: z.number().positive().default(1).describe("Quantity (units, or kg for weighted items like 0.5)"),
+        }),
+      ).min(1).max(200),
+      mode: z.enum(["exact", "cheapest_alternative"]).default("exact").describe("'exact' matches identical barcodes and also shows cheaperSwap suggestions; 'cheapest_alternative' actively picks the cheapest equivalent product (including private labels & promos) per chain"),
+      deliveryOnly: z.boolean().default(true).describe("Compare only online delivery supermarkets (default true)"),
+      channel: z.enum(["online", "in_store", "all"]).default("online").describe("Price feed channel: 'online' (default, dedicated online feeds only), 'in_store', or 'all'"),
+      allowInStoreFallback: z.boolean().default(false).describe("When channel='online', allow delivery chains without a separate online XML feed (labeled priceSource: 'in_store_fallback')"),
+      includeLiveRamiLevy: z.boolean().default(false).describe("When channel='online', also price the basket live against your Rami Levy fulfillment store with priceSource='live_api' and real inStock booleans"),
+      store: z.string().optional().describe("Optional Rami Levy store ID override when includeLiveRamiLevy=true"),
+      includeClubPromos: z.boolean().default(false).describe("Include club/credit-card-only promotions"),
+      includeCoupons: z.boolean().default(false).describe("Include app/store coupons in effective totals"),
+      compact: z.boolean().default(false).describe("Omit per-item alternatives arrays to reduce JSON payload size on large baskets"),
+      verifyStock: z.boolean().default(false).describe("Run bounded live stock verification on the top 1-3 candidate swaps"),
+    },
+    wrap(async ({ items, mode, deliveryOnly, channel, allowInStoreFallback, includeLiveRamiLevy, store, includeClubPromos, includeCoupons, compact, verifyStock }) => {
+      const db = getDb();
+      if (!getSyncStatus(db).length) return "No price data synced yet. Call grocery_sync_prices first.";
+      let comp = compareBasket(db, items, { mode, deliveryOnly, channel, allowInStoreFallback, includeClubPromos, includeCoupons, compact });
+      if (includeLiveRamiLevy) {
+        comp = await mergeLiveRamiLevyIntoComparison(db, items, comp, { store });
+      }
+      return verifyStock ? applyVerifyStockToComparison(comp) : comp;
+    }),
+  );
+
+  // ---- Flagship "Pay Less & Get Quickly" Planner ----
+  server.tool(
+    "grocery_plan_shop",
+    "All-in-one shopping planner optimized for paying less and getting groceries quickly. Compares all Israeli delivery supermarkets (including express Wolt Market 20-40 min & AM:PM), computes landed cost (basket + delivery fee), exact vs private-label swap savings, stock-up promo tips, split-basket savings, and live delivery slots/branches.",
+    {
+      items: z
+        .array(
+          z.object({
+            query: z.string().min(1).describe("Product name or barcode"),
+            quantity: z.number().positive().default(1),
+          }),
+        )
+        .max(200)
+        .optional()
+        .describe("Shopping list; if omitted, automatically uses your saved weekly staples"),
+      city: z.string().default("").describe("Optional Israeli city in Hebrew (e.g. 'תל אביב', 'חיפה') to check local delivery branch coverage"),
+      priority: z.enum(["balanced", "cheapest", "fastest"]).default("balanced").describe("'cheapest' minimizes landed cost; 'fastest' favors 20-60 min express (Wolt Market/AM:PM) or earliest slot; 'balanced' picks best overall value"),
+      channel: z.enum(["online", "in_store", "all"]).default("online").describe("Price feed channel (defaults to 'online' so online stores are never silently mixed with physical branch feeds)"),
+      allowInStoreFallback: z.boolean().default(false).describe("Include delivery chains without a separate online XML feed (labeled priceSource: 'in_store_fallback')"),
+      includeClubPromos: z.boolean().default(false),
+      includeCoupons: z.boolean().default(false),
+    },
+    wrap(async ({ items, city, priority, channel, allowInStoreFallback, includeClubPromos, includeCoupons }) => {
+      const db = getDb();
+      if (!getSyncStatus(db).length) return "No price data synced yet. Call grocery_sync_prices first.";
+      const list = items?.length ? items : getUserStaples(db, getSessionId());
+      if (!list.length) {
+        return "Provide an `items` list or save your regular weekly items first with `grocery_staples_save`.";
+      }
+
+      const exact = compareBasket(db, list, { mode: "exact", deliveryOnly: true, channel, allowInStoreFallback, includeClubPromos, includeCoupons });
+      const smart = compareBasket(db, list, { mode: "cheapest_alternative", deliveryOnly: true, channel, allowInStoreFallback, includeClubPromos, includeCoupons });
+
+      const bestExact = exact.chains[0] ?? null;
+      const bestSmart = smart.chains[0] ?? null;
+      const expressChains = smart.chains.filter((c) => c.speedTier === "express" && c.matched >= Math.ceil(list.length * 0.6));
+      const fastestExpress = expressChains[0] ?? null;
+
+      // Collect top stock-up promo tips across winning chain
+      const stockUpTips = [];
+      if (bestSmart) {
+        for (const row of smart.items) {
+          const tip = row.perChain[bestSmart.chain]?.stockUpTip;
+          if (tip) stockUpTips.push({ item: row.query, chain: bestSmart.chain, ...tip });
+        }
+      }
+
+      // Check live delivery slots for connected chains + city branches in parallel (best-effort)
+      const sess = getUserSession();
+      const [shSlots, rlSlots, hhSlots, ttBranches, fmBranches] = await Promise.all([
+        sess.shufersal ? sh.getShufersalDeliverySlots().catch(() => null) : null,
+        sess.ramiLevy ? rl.getRamiLevyDeliverySlots().catch(() => null) : null,
+        sess.hazi_hinam ? hh.getHaziHinamDeliverySlots().catch(() => null) : null,
+        city ? sp.findSelfpointBranches("tiv_taam", city).catch(() => null) : null,
+        city ? sp.findSelfpointBranches("freshmarket", city).catch(() => null) : null,
+      ]);
+
+      let recommended = bestSmart;
+      let recommendationReason = "Lowest total landed cost (basket + delivery) with smart swaps & active promos.";
+      if (priority === "fastest" && fastestExpress) {
+        recommended = fastestExpress;
+        recommendationReason = `Fastest express delivery (${fastestExpress.typicalSpeed}).`;
+      } else if (priority === "balanced" && fastestExpress && bestSmart) {
+        const expressPremium = Math.round((fastestExpress.landedTotal - bestSmart.landedTotal) * 100) / 100;
+        if (expressPremium <= 20 && fastestExpress.matched >= bestSmart.matched) {
+          recommended = fastestExpress;
+          recommendationReason = `Express delivery (${fastestExpress.typicalSpeed}) is only ₪${expressPremium} more than the cheapest supermarket.`;
+        }
+      }
+
+      const sameMatchExactSmart = bestExact && bestSmart && bestExact.matched === bestSmart.matched;
+      const sameMatchExpress = fastestExpress && bestSmart && fastestExpress.matched === bestSmart.matched;
+
+      return {
+        priority,
+        itemCount: list.length,
+        recommended: recommended
+          ? {
+              chain: recommended.chain,
+              basketTotal: recommended.total,
+              estimatedDeliveryFee: recommended.estimatedDeliveryFee,
+              landedTotal: recommended.landedTotal,
+              typicalSpeed: recommended.typicalSpeed,
+              matched: recommended.matched,
+              missing: recommended.missing,
+              reason: recommendationReason,
+            }
+          : null,
+        savingsSummary: {
+          bestExactSingle: bestExact ? { chain: bestExact.chain, matched: bestExact.matched, landedTotal: bestExact.landedTotal } : null,
+          bestWithSwaps: bestSmart ? { chain: bestSmart.chain, matched: bestSmart.matched, landedTotal: bestSmart.landedTotal } : null,
+          swapSavings: sameMatchExactSmart ? Math.round((bestExact.landedTotal - bestSmart.landedTotal) * 100) / 100 : null,
+          fastestExpress: fastestExpress
+            ? {
+                chain: fastestExpress.chain,
+                matched: fastestExpress.matched,
+                landedTotal: fastestExpress.landedTotal,
+                typicalSpeed: fastestExpress.typicalSpeed,
+                premiumVsCheapest: sameMatchExpress ? Math.round((fastestExpress.landedTotal - bestSmart.landedTotal) * 100) / 100 : null,
+              }
+            : null,
+        },
+        topDeliveryChains: smart.chains.slice(0, 6),
+        ...(smart.splitBasketTip ? { splitBasketTip: smart.splitBasketTip } : {}),
+        ...(stockUpTips.length ? { stockUpTips: stockUpTips.slice(0, 8) } : {}),
+        liveDelivery: {
+          ...(shSlots ? { shufersalEarliestSlot: shSlots.slots[0] ?? null, shufersalSlotCount: shSlots.availableCount } : {}),
+          ...(rlSlots ? { ramiLevyEarliestSlot: rlSlots.slots[0] ?? null, ramiLevySlotCount: rlSlots.availableCount } : {}),
+          ...(hhSlots ? { haziHinamEarliestSlot: hhSlots.slots[0] ?? null, haziHinamSlotCount: hhSlots.availableCount } : {}),
+          ...(ttBranches ? { tivTaamCityMatches: ttBranches.matched } : {}),
+          ...(fmBranches ? { freshmarketCityMatches: fmBranches.matched } : {}),
+        },
+      };
+    }),
+  );
+
+  // ---- Saved Weekly Staples ("My Regular List") ----
+  server.tool(
+    "grocery_staples_list",
+    "Show your saved regular/weekly grocery staples list.",
+    {},
+    wrap(() => ({ items: getUserStaples(getDb(), getSessionId()) })),
+  );
+
+  server.tool(
+    "grocery_staples_save",
+    "Add or update items in your saved regular/weekly grocery staples list (persisted per user in SQLite).",
+    {
+      items: z
+        .array(
+          z.object({
+            query: z.string().min(1).describe("Product name or barcode (e.g. 'חלב 3%', 'קוטג 5%', 'עגבניות')"),
+            quantity: z.number().positive().default(1),
+            notes: z.string().default(""),
+          }),
+        )
+        .min(1)
+        .max(200),
+    },
+    wrap(({ items }) => ({ saved: true, items: upsertUserStaples(getDb(), getSessionId(), items) })),
+  );
+
+  server.tool(
+    "grocery_staples_remove",
+    "Remove items from your saved weekly staples list (or pass clearAll: true to wipe the list).",
+    {
+      queries: z.array(z.string().min(1)).max(200).default([]),
+      clearAll: z.boolean().default(false),
+    },
+    wrap(({ queries, clearAll }) => {
+      const db = getDb();
+      const uid = getSessionId();
+      const items = clearAll ? clearUserStaples(db, uid) : removeUserStaples(db, uid, queries);
+      return { items };
+    }),
+  );
+
+  server.tool(
+    "grocery_staples_deals",
+    "Check which items from your saved weekly staples list are currently on sale or have active coupons across all synced Israeli supermarkets.",
+    {
+      includeClubPromos: z.boolean().default(false),
+      includeCoupons: z.boolean().default(false),
+    },
+    wrap(({ includeClubPromos, includeCoupons }) => {
+      const db = getDb();
+      const staples = getUserStaples(db, getSessionId());
+      if (!staples.length) return "Your staples list is empty. Save your regular items with `grocery_staples_save` first.";
+      const comp = compareBasket(db, staples, { mode: "cheapest_alternative", deliveryOnly: true, includeClubPromos, includeCoupons });
+      const deals = [];
+      for (const row of comp.items) {
+        for (const [chain, info] of Object.entries(row.perChain)) {
+          if (info?.appliedPromo || info?.stockUpTip) {
+            deals.push({
+              staple: row.query,
+              chain,
+              product: info.name,
+              price: info.price,
+              lineTotal: info.lineTotal,
+              ...(info.appliedPromo ? { appliedPromo: info.appliedPromo } : {}),
+              ...(info.stockUpTip ? { stockUpTip: info.stockUpTip } : {}),
+            });
+          }
+        }
+      }
+      deals.sort((a, b) => (b.appliedPromo?.savings ?? 0) - (a.appliedPromo?.savings ?? 0));
+      return {
+        stapleCount: staples.length,
+        cheapestDeliveryChain: comp.cheapestChain,
+        topChains: comp.chains.slice(0, 5),
+        activeDealsCount: deals.length,
+        deals: deals.slice(0, 25),
+      };
+    }),
+  );
+
+  server.tool(
+    "grocery_find_cheaper_alternatives",
+    "Given a product name or barcode (e.g. 'קוטג תנובה 5%' or 'שמן זית יד מרדכי'), strips the brand and finds cheaper products doing the same job (private labels, rival brands, better-value sizes) ranked by effective price & unit price after promos and coupons.",
+    {
+      query: z.string().min(1).describe("Branded product name or barcode"),
+      chain: ChainEnum.optional().describe("Optional chain filter"),
+      quantity: z.number().positive().default(1),
+      includeClubPromos: z.boolean().default(false),
+      includeCoupons: z.boolean().default(false),
+      verifyStock: z.boolean().default(true).describe("Run bounded live stock verification on the top 3 candidate swaps and exclude OOS items"),
+      limit: z.number().int().min(1).max(20).default(8),
+    },
+    wrap(async ({ query, chain, quantity, includeClubPromos, includeCoupons, verifyStock, limit }) => {
+      const db = getDb();
+      if (!getSyncStatus(db).length) return "No price data synced yet. Call grocery_sync_prices first.";
+      const res = findCheaperAlternatives(db, query, { chain, quantity, includeClubPromos, includeCoupons, limit });
+      if (!verifyStock || !res.alternatives.length) return res;
+      const { verified, filteredOutOfStock } = await verifyCandidatesStock(res.alternatives, {
+        maxCheck: 3,
+        concurrency: 3,
+        verifier: liveStockVerifier,
+      });
+      return {
+        ...res,
+        alternatives: verified,
+        ...(filteredOutOfStock.length ? { filteredOutOfStock } : {}),
+      };
+    }),
+  );
+
+  server.tool(
+    "grocery_find_deals",
+    `Find the biggest active promotions and coupons across all ${ALL_CHAINS.length} Israeli supermarkets, filterable by keyword, chain, or couponsOnly.`,
+    {
+      query: z.string().default("").describe("Optional category/product keyword (e.g. 'שמן זית', 'חלב', 'קפה')"),
+      chain: ChainEnum.optional().describe("Optional chain filter"),
+      couponsOnly: z.boolean().default(false).describe("Return only app/store coupons"),
+      includeClubPromos: z.boolean().default(true).describe("Include club-only deals"),
+      limit: z.number().int().min(1).max(50).default(20),
+    },
+    wrap(({ query, chain, couponsOnly, includeClubPromos, limit }) => {
+      const db = getDb();
+      if (!getSyncStatus(db).length) return "No price data synced yet. Call grocery_sync_prices first.";
+      return findDeals(db, { query, chain, couponsOnly, includeClubPromos, limit });
+    }),
+  );
+
+  server.tool(
+    "grocery_fill_cart",
+    "Fill a live online cart at Rami Levy, Shufersal Online, Hazi Hinam, Tiv Taam, or Freshmarket from a shopping list and return the direct checkout URL so the user can pick a delivery slot and pay. Defaults to mode='merge' (adds into existing cart); pass mode='replace' to clear the cart first. Always confirm the item list with the user first.",
+    {
+      chain: z.enum(["rami_levy", "shufersal", "hazi_hinam", "tiv_taam", "freshmarket"]).describe("Target online store to fill cart at"),
+      store: z.string().optional().describe("Optional Rami Levy store ID override (defaults to your account's assigned store, RAMI_LEVY_STORE_ID, or '331')"),
+      mode: z.enum(["merge", "replace"]).default("merge").describe("'merge' (default) adds items into your existing cart; 'replace' clears the existing cart before adding"),
+      items: z.array(
+        z.object({
+          query: z.string().min(1).describe("Product name, barcode, or store product ID"),
+          productId: z.union([z.string(), z.number()]).optional().describe("Optional direct store product ID (e.g. Rami Levy numeric ID like 359120)"),
+          name: z.string().optional().describe("Optional human-readable product name for better same-store fallback suggestions"),
+          quantity: z.number().positive().default(1).describe("Quantity (units, or kg for weighted items like 0.5)"),
+        }),
+      ).min(1).max(200),
+    },
+    wrap(async ({ chain, store, mode, items }) => {
+      const db = getDb();
+      const added = [];
+      const notFound = [];
+      const outOfStock = [];
+      if (chain === "rami_levy") {
+        if (mode === "replace") await rl.clearRamiLevyCart();
+        const currentCart = await rl.getRamiLevyCart(store);
+        const effStore = currentCart.storeId;
+        const toAdd = [];
+        for (const req of items) {
+          if (req.productId !== undefined && req.productId !== null && String(req.productId).trim() !== "") {
+            const pid = parsePositiveIntId(req.productId, "Rami Levy");
+            toAdd.push({ id: pid, name: req.name || req.query, quantity: req.quantity });
+            added.push({ query: req.query, matched: req.name || `#${pid}`, id: pid, quantity: req.quantity, directProductId: true });
+            continue;
+          }
+          const res = await rl.searchRamiLevyCatalog(req.query, { store: effStore, limit: 5 });
+          const match = res.items.find((x) => x.inStock === true) ?? res.items.find((x) => x.inStock !== false) ?? res.items[0];
+          if (!match) {
+            if (/^\d{4,6}$/.test(req.query.trim())) {
+              const pid = parsePositiveIntId(req.query.trim(), "Rami Levy");
+              toAdd.push({ id: pid, name: req.name || req.query, quantity: req.quantity });
+              added.push({ query: req.query, matched: req.name || `#${pid}`, id: pid, quantity: req.quantity, directProductId: true });
+              continue;
+            }
+            const { resolvedName, alternatives } = await findSameStoreAlternatives(db, chain, req, { store: effStore });
+            notFound.push({
+              query: req.query,
+              ...(resolvedName ? { name: resolvedName } : {}),
+              reason: isUniversalBarcode(req.query) ? "not_in_store" : "unmatched_query",
+              alternatives,
+            });
+          } else if (match.inStock === false) {
+            const { alternatives } = await findSameStoreAlternatives(db, chain, { ...req, name: match.name }, { store: effStore });
+            outOfStock.push({
+              query: req.query,
+              id: match.id,
+              name: match.name,
+              reason: "out_of_stock",
+              inStock: false,
+              stockSource: "live_api",
+              alternatives,
+            });
+          } else {
+            toAdd.push({ id: match.id, name: match.name, quantity: req.quantity });
+            added.push({ query: req.query, matched: match.name, id: match.id, quantity: req.quantity, price: match.price, inStock: match.inStock, stockSource: match.stockSource });
+          }
+        }
+        const cart = toAdd.length ? await rl.addToRamiLevyCart(store, toAdd) : currentCart;
+        const combinedOos = [...outOfStock, ...(cart.outOfStock ?? [])];
+        return {
+          chain,
+          mode,
+          storeId: cart.storeId,
+          storeSource: cart.storeSource,
+          added,
+          notFound,
+          outOfStock: combinedOos,
+          partialQty: cart.partialQty ?? [],
+          cart,
+          checkoutUrl: rl.RAMI_LEVY_CHECKOUT_URL,
+        };
+      }
+
+      if (chain === "hazi_hinam") {
+        if (mode === "replace") await hh.clearHaziHinamCart();
+        const toAdd = [];
+        for (const req of items) {
+          if (req.productId !== undefined && req.productId !== null && String(req.productId).trim() !== "") {
+            toAdd.push({ id: req.productId, quantity: req.quantity });
+            added.push({ query: req.query, matched: req.name || String(req.productId), id: req.productId, quantity: req.quantity, directProductId: true });
+            continue;
+          }
+          const res = await hh.searchHaziHinamOnline(req.query, { limit: 5 });
+          const match = res.items.find((x) => x.inStock === true) ?? res.items.find((x) => x.inStock !== false) ?? res.items[0];
+          if (!match?.id) {
+            const { resolvedName, alternatives } = await findSameStoreAlternatives(db, chain, req);
+            notFound.push({
+              query: req.query,
+              ...(resolvedName ? { name: resolvedName } : {}),
+              reason: isUniversalBarcode(req.query) ? "not_in_store" : "unmatched_query",
+              alternatives,
+            });
+          } else if (match.inStock === false) {
+            const { alternatives } = await findSameStoreAlternatives(db, chain, { ...req, name: match.name });
+            outOfStock.push({ query: req.query, id: match.id, name: match.name, reason: "out_of_stock", inStock: false, stockSource: "live_api", alternatives });
+          } else {
+            toAdd.push({ id: match.id, quantity: req.quantity, quantityType: match.quantityType });
+            added.push({ query: req.query, matched: match.name, id: match.id, quantity: req.quantity, price: match.price, inStock: match.inStock, stockSource: match.stockSource });
+          }
+        }
+        const cart = toAdd.length ? await hh.addToHaziHinamCart(toAdd) : await hh.getHaziHinamCart();
+        return { chain, mode, added, notFound, outOfStock, partialQty: [], cart, checkoutUrl: hh.HAZI_HINAM_CHECKOUT_URL };
+      }
+
+      if (chain === "tiv_taam" || chain === "freshmarket") {
+        if (mode === "replace") await sp.clearSelfpointCart(chain);
+        const toAdd = [];
+        for (const req of items) {
+          if (req.productId !== undefined && req.productId !== null && String(req.productId).trim() !== "") {
+            const pid = parsePositiveIntId(req.productId, chain);
+            toAdd.push({ id: pid, quantity: req.quantity });
+            added.push({ query: req.query, matched: req.name || `#${pid}`, id: pid, quantity: req.quantity, directProductId: true });
+            continue;
+          }
+          const isBc = isUniversalBarcode(req.query);
+          let match = null;
+          if (isBc) {
+            // 1. Try direct barcode query first
+            const bcRes = await sp.searchSelfpointCatalog(chain, req.query, { limit: 10 });
+            match = sp.pickBestSelfpointMatch(req.query, bcRes.items, { isBarcode: true });
+            // 2. Fallback: search by Hebrew name from SQLite, but still require exact barcode match
+            if (!match) {
+              const row = db.prepare("SELECT name FROM prices WHERE barcode = ? AND chain = ? LIMIT 1").get(req.query, chain)
+                ?? db.prepare("SELECT name FROM prices WHERE barcode = ? LIMIT 1").get(req.query);
+              const term = row?.name ? cleanQueryForTextSearch(row.name) || row.name : "";
+              if (term) {
+                const nameRes = await sp.searchSelfpointCatalog(chain, term, { limit: 15 });
+                match = sp.pickBestSelfpointMatch(req.query, nameRes.items, { isBarcode: true });
+              }
+            }
+          } else {
+            const res = await sp.searchSelfpointCatalog(chain, req.query, { limit: 10 });
+            match = sp.pickBestSelfpointMatch(req.query, res.items, { isBarcode: false });
+          }
+          if (!match?.id) {
+            const { resolvedName, alternatives } = await findSameStoreAlternatives(db, chain, req);
+            notFound.push({
+              query: req.query,
+              ...(resolvedName ? { name: resolvedName } : {}),
+              reason: isUniversalBarcode(req.query) ? "not_in_store" : "unmatched_query",
+              alternatives,
+            });
+          } else if (match.inStock === false) {
+            const { alternatives } = await findSameStoreAlternatives(db, chain, { ...req, name: match.name });
+            outOfStock.push({ query: req.query, id: match.id, name: match.name, reason: "out_of_stock", inStock: false, stockSource: "live_api", alternatives });
+          } else {
+            toAdd.push({ id: match.id, quantity: req.quantity, isWeighable: match.isWeighable });
+            added.push({ query: req.query, matched: match.name, id: match.id, quantity: req.quantity, price: match.price, inStock: match.inStock, stockSource: match.stockSource });
+          }
+        }
+        const cart = toAdd.length ? await sp.addToSelfpointCart(chain, toAdd) : await sp.getSelfpointCart(chain);
+        return { chain, mode, added, notFound, outOfStock, partialQty: [], cart, checkoutUrl: sp.SELFPOINT_CHAINS[chain].checkoutUrl };
+      }
+
+      if (mode === "replace") await sh.clearShufersalCart();
+      for (const req of items) {
+        if (req.productId !== undefined && req.productId !== null && String(req.productId).trim() !== "") {
+          await sh.addToShufersalCart(String(req.productId), req.quantity);
+          added.push({ query: req.query, matched: req.name || String(req.productId), code: String(req.productId), quantity: req.quantity, directProductId: true });
+          continue;
+        }
+        const res = await sh.searchShufersalOnline(req.query, { limit: 5 });
+        const match = res.items.find((x) => x.inStock === true) ?? res.items.find((x) => x.inStock !== false) ?? res.items[0];
+        if (!match?.code) {
+          const { resolvedName, alternatives } = await findSameStoreAlternatives(db, chain, req);
+          notFound.push({
+            query: req.query,
+            ...(resolvedName ? { name: resolvedName } : {}),
+            reason: isUniversalBarcode(req.query) ? "not_in_store" : "unmatched_query",
+            alternatives,
+          });
+        } else if (match.inStock === false) {
+          const { alternatives } = await findSameStoreAlternatives(db, chain, { ...req, name: match.name });
+          outOfStock.push({ query: req.query, code: match.code, name: match.name, reason: "out_of_stock", inStock: false, stockSource: "live_api", alternatives });
+        } else {
+          await sh.addToShufersalCart(match.code, req.quantity);
+          added.push({ query: req.query, matched: match.name, code: match.code, quantity: req.quantity, price: match.price, inStock: match.inStock, stockSource: match.stockSource });
+        }
+      }
+      const cart = await sh.getShufersalCart().catch(() => null);
+      return { chain, mode, added, notFound, outOfStock, partialQty: [], ...(cart ? { cart } : {}), checkoutUrl: sh.SHUFERSAL_CHECKOUT_URL };
+    }),
+  );
+
+  // ---- Unified Cart Management (get, fill, update, remove, clear/delete) ----
+  server.tool(
+    "grocery_get_cart",
+    "View your current online shopping basket at Shufersal Online, Rami Levy, Hazi Hinam, Tiv Taam, or Freshmarket.",
+    {
+      chain: z.enum(["shufersal", "rami_levy", "hazi_hinam", "tiv_taam", "freshmarket"]).describe("Supermarket chain"),
+      store: z.string().optional().describe("Optional Rami Levy store ID override"),
+    },
+    wrap(({ chain, store }) => getCartForChain(chain, store)),
+  );
+
+  server.tool(
+    "grocery_compare_cart",
+    `Fetch your current live online cart from Rami Levy, Shufersal, Hazi Hinam, Tiv Taam, or Freshmarket and compare every item (barcode-first, with cleaned text fallback) across online Israeli supermarkets.`,
+    {
+      chain: z.enum(["shufersal", "rami_levy", "hazi_hinam", "tiv_taam", "freshmarket"]).describe("Supermarket chain whose live cart to compare"),
+      store: z.string().optional().describe("Optional Rami Levy store ID override (defaults to your account's assigned store)"),
+      mode: z.enum(["exact", "cheapest_alternative"]).default("exact"),
+      deliveryOnly: z.boolean().default(true).describe("Compare online delivery chains only (default true)"),
+      channel: z.enum(["online", "in_store", "all"]).default("online").describe("Price feed channel (default 'online' so online stores are never mixed with physical branch feeds)"),
+      allowInStoreFallback: z.boolean().default(false).describe("Include delivery chains without a separate online XML feed (labeled priceSource: 'in_store_fallback')"),
+      includeClubPromos: z.boolean().default(false),
+      includeCoupons: z.boolean().default(false),
+      compact: z.boolean().default(true).describe("Omit per-item alternatives arrays to keep large cart comparisons concise"),
+      verifyStock: z.boolean().default(false).describe("Run bounded live stock verification on the top 1-3 candidate swaps"),
+    },
+    wrap(async ({ chain, store, mode, deliveryOnly, channel, allowInStoreFallback, includeClubPromos, includeCoupons, compact, verifyStock }) => {
+      const db = getDb();
+      if (!getSyncStatus(db).length) return "No price data synced yet. Call grocery_sync_prices first.";
+      const cart = await getCartForChain(chain, store);
+      const rawItems = cart?.items ?? [];
+      const basketItems = rawItems
+        .filter((it) => it && (it.barcode || it.name))
+        .slice(0, 60)
+        .map((it) => {
+          const bc = String(it.barcode ?? "").trim();
+          const hasValidBarcode = /^\d{7,14}$/.test(bc);
+          return {
+            query: hasValidBarcode ? bc : String(it.name),
+            name: String(it.name ?? ""),
+            quantity: Number(it.quantity) > 0 ? Number(it.quantity) : 1,
+          };
+        });
+      if (!basketItems.length) return { sourceChain: chain, error: "Your cart is currently empty." };
+      const sourceSubtotal = cart.subtotal ?? cart.totalPrice ?? cart.price ?? null;
+      const sourceDeliveryFee = cart.deliveryFee ?? null;
+      const sourceTotalWithDelivery = cart.totalWithDelivery ?? null;
+      let comparison = compareBasket(db, basketItems, {
+        mode,
+        deliveryOnly,
+        channel,
+        allowInStoreFallback,
+        includeClubPromos,
+        includeCoupons,
+        compact,
+        sourceCart:
+          typeof sourceSubtotal === "number"
+            ? {
+                chain,
+                storeId: cart.storeId ? String(cart.storeId) : chain === "rami_levy" ? String(store || "331") : undefined,
+                storeSource: cart.storeSource ?? undefined,
+                storeName: chain === "rami_levy" ? "רמי לוי אונליין" : undefined,
+                subtotal: sourceSubtotal,
+                deliveryFee: sourceDeliveryFee,
+                totalWithDelivery: sourceTotalWithDelivery,
+                items: rawItems.filter((it) => it && (it.barcode || it.name)).slice(0, 60),
+              }
+            : null,
+      });
+      if (verifyStock) comparison = await applyVerifyStockToComparison(comparison);
+      return {
+        sourceChain: chain,
+        ...(cart.storeId ? { sourceStoreId: cart.storeId } : {}),
+        ...(cart.storeSource ? { sourceStoreSource: cart.storeSource } : {}),
+        sourceSubtotal,
+        sourceDeliveryFee,
+        sourceTotalWithDelivery,
+        itemCount: basketItems.length,
+        barcodesResolved: basketItems.filter((it) => /^\d{7,14}$/.test(it.query)).length,
+        comparison,
+      };
+    }),
+  );
+
+  server.tool(
+    "grocery_remove_from_cart",
+    "Remove one or more items from your online basket at Shufersal Online, Rami Levy, Hazi Hinam, Tiv Taam, or Freshmarket. Confirm with the user first.",
+    {
+      chain: z.enum(["shufersal", "rami_levy", "hazi_hinam", "tiv_taam", "freshmarket"]).describe("Supermarket chain"),
+      productCodes: z.array(z.string().min(1)).min(1).max(200).describe("Product codes/IDs to remove"),
+      store: z.string().optional().describe("Optional Rami Levy store ID override (defaults to your account's assigned store, RAMI_LEVY_STORE_ID, or '331')"),
+    },
+    wrap(async ({ chain, productCodes, store }) => {
+      if (chain === "rami_levy") {
+        return rl.removeFromRamiLevyCart(store, productCodes.map((c) => parsePositiveIntId(c, "Rami Levy")));
+      }
+      if (chain === "hazi_hinam") {
+        return hh.removeFromHaziHinamCart(productCodes);
+      }
+      if (chain === "tiv_taam" || chain === "freshmarket") {
+        return sp.removeFromSelfpointCart(chain, productCodes.map((c) => parsePositiveIntId(c, chain)));
+      }
+      let cart = null;
+      for (const code of productCodes) {
+        cart = await sh.removeFromShufersalCart(code);
+      }
+      return cart ?? sh.getShufersalCart();
+    }),
+  );
+
+  server.tool(
+    "grocery_update_cart_item",
+    "Update an item's quantity in your online basket (0 removes it). Confirm with the user first.",
+    {
+      chain: z.enum(["shufersal", "rami_levy", "tiv_taam", "freshmarket"]).describe("Supermarket chain"),
+      productCode: z.string().min(1).describe("Product code (Shufersal) or numeric product ID (Rami Levy / Tiv Taam / Freshmarket)"),
+      quantity: z.number().int().min(0).describe("New quantity (0 removes the item)"),
+      store: z.string().optional().describe("Optional Rami Levy store ID override"),
+    },
+    wrap(({ chain, productCode, quantity, store }) => {
+      if (chain === "shufersal") return sh.updateShufersalCartItem(productCode, quantity);
+      if (chain === "tiv_taam" || chain === "freshmarket") {
+        return sp.updateSelfpointCartItem(chain, parsePositiveIntId(productCode, chain), quantity);
+      }
+      return rl.updateRamiLevyQuantity(store, parsePositiveIntId(productCode, "Rami Levy"), quantity);
+    }),
+  );
+
+  server.tool(
+    "grocery_clear_cart",
+    "Delete / clear your entire online shopping basket at Shufersal Online, Rami Levy, Hazi Hinam, Tiv Taam, or Freshmarket. Always confirm with the user before clearing their cart.",
+    {
+      chain: z.enum(["shufersal", "rami_levy", "hazi_hinam", "tiv_taam", "freshmarket"]).describe("Supermarket chain whose basket to clear"),
+    },
+    wrap(({ chain }) => {
+      if (chain === "shufersal") return sh.clearShufersalCart();
+      if (chain === "rami_levy") return rl.clearRamiLevyCart();
+      if (chain === "hazi_hinam") return hh.clearHaziHinamCart();
+      return sp.clearSelfpointCart(chain);
+    }),
+  );
+
+  // ---- Unified Order History & Order-Based Deal Finder ----
+  const OrderChainEnum = z.enum(["shufersal", "rami_levy", "hazi_hinam", "tiv_taam", "freshmarket"]);
+
+  server.tool(
+    "grocery_my_orders",
+    "List your recent online supermarket orders (active and past) for Shufersal, Rami Levy, Hazi Hinam, Tiv Taam, or Freshmarket.",
+    {
+      chain: OrderChainEnum.describe("Supermarket chain"),
+      limit: z.number().int().min(1).max(30).default(10),
+    },
+    wrap(({ chain, limit }) => getOrdersForChain(chain, limit)),
+  );
+
+  server.tool(
+    "grocery_order_details",
+    "Get the full itemized product list of a specific past or active order. On Shufersal and Rami Levy, pass action='open_for_edit' to load an active order into your cart for editing, or action='cancel_edit' to exit edit mode. Both change the account: confirm with the user first.",
+    {
+      chain: z.enum(["shufersal", "rami_levy", "tiv_taam", "freshmarket"]).describe("Supermarket chain"),
+      orderId: z.string().min(1).describe("Order ID from grocery_my_orders"),
+      action: z.enum(["view", "open_for_edit", "cancel_edit"]).default("view").describe("'view' (default) returns order details; 'open_for_edit' loads an active Shufersal/Rami Levy order into your cart for editing; 'cancel_edit' discards edit mode"),
+    },
+    wrap(({ chain, orderId, action }) => {
+      if (action === "open_for_edit") {
+        if (chain === "rami_levy") return rl.openRamiLevyOrderForEdit(orderId);
+        if (chain === "shufersal") return sh.openShufersalOrderForEdit(orderId);
+        throw new Error(`Editing active orders is supported on Shufersal and Rami Levy (not ${chain}).`);
+      }
+      if (action === "cancel_edit") {
+        if (chain === "rami_levy") return rl.cancelRamiLevyOrderEdit(orderId);
+        if (chain === "shufersal") return sh.cancelShufersalOrderEdit(orderId);
+        throw new Error(`Editing active orders is supported on Shufersal and Rami Levy (not ${chain}).`);
+      }
+      return getOrderDetailsForChain(chain, orderId);
+    }),
+  );
+
+  server.tool(
+    "grocery_deals_for_last_order",
+    `Fetch your latest (or specified) supermarket order, extract all products you bought, and compare the entire basket across all ${ALL_CHAINS.length} Israeli supermarkets today — highlighting cheapest store, active promos, coupons, and cheaper swaps.`,
+    {
+      chain: z.enum(["shufersal", "rami_levy", "tiv_taam", "freshmarket"]).describe("Supermarket chain to pull your past order from"),
+      orderId: z.string().optional().describe("Optional specific orderId; defaults to your most recent order"),
+      mode: z.enum(["exact", "cheapest_alternative"]).default("cheapest_alternative"),
+      includeClubPromos: z.boolean().default(false),
+      includeCoupons: z.boolean().default(false),
+    },
+    wrap(async ({ chain, orderId, mode, includeClubPromos, includeCoupons }) => {
+      const db = getDb();
+      if (!getSyncStatus(db).length) return "No price data synced yet. Call grocery_sync_prices first.";
+      let targetOrderId = orderId;
+      if (!targetOrderId) {
+        const list = await getOrdersForChain(chain, 5);
+        const all = list.orders ?? [...(list.activeOrders ?? []), ...(list.closedOrders ?? [])];
+        targetOrderId = all[0]?.orderId;
+        if (!targetOrderId) return { chain, error: "No recent orders found on this account." };
+      }
+      const details = await getOrderDetailsForChain(chain, targetOrderId);
+      const basketItems = (details.items ?? [])
+        .filter((it) => it.barcode || it.name)
+        .slice(0, 40)
+        .map((it) => ({ query: it.barcode && /^\d{7,14}$/.test(it.barcode) ? it.barcode : it.name, quantity: Number(it.quantity) || 1 }));
+      if (!basketItems.length) return { chain, orderId: targetOrderId, error: "Order has no recognizable items." };
+      const comparison = compareBasket(db, basketItems, { mode, deliveryOnly: true, channel: "online", includeClubPromos, includeCoupons });
+      return {
+        sourceChain: chain,
+        sourceOrderId: targetOrderId,
+        sourceTotalPaid: details.totalPrice,
+        itemCount: basketItems.length,
+        comparison,
+      };
+    }),
+  );
+
+  // ---- Unified Shipping / Delivery Slots & Branches ----
+  server.tool(
+    "grocery_delivery_slots",
+    "Check available home delivery time slots and fees for Shufersal Online, Rami Levy, Hazi Hinam, Tiv Taam, or Freshmarket. On Shufersal and Rami Levy, pass selectSlotCode (and optional orderId on Shufersal for an active order) to book/change your delivery window. Booking or changing a slot changes the account (and can change the fee of a placed order): confirm the exact slot with the user first.",
+    {
+      chain: z.enum(["shufersal", "rami_levy", "hazi_hinam", "tiv_taam", "freshmarket"]).describe("Supermarket chain"),
+      city: z.string().optional().describe("Optional Hebrew city name for Tiv Taam / Freshmarket (e.g. 'תל אביב', 'חיפה')"),
+      selectSlotCode: z.string().optional().describe("Optional slot code (from slots[].code) to book/change your delivery window (supported on Shufersal and Rami Levy)"),
+      orderId: z.string().optional().describe("Optional active Shufersal orderId to change the delivery window of an already-placed order"),
+    },
+    wrap(({ chain, city, selectSlotCode, orderId }) => {
+      if (selectSlotCode) {
+        if (chain === "shufersal") return sh.selectShufersalDeliverySlot(selectSlotCode, { orderId });
+        if (chain === "rami_levy") return rl.selectRamiLevyDeliverySlot(selectSlotCode);
+        throw new Error(`Selecting/booking a delivery slot via MCP is currently supported on Shufersal and Rami Levy (not ${chain}).`);
+      }
+      if (chain === "shufersal") return sh.getShufersalDeliverySlots();
+      if (chain === "rami_levy") return rl.getRamiLevyDeliverySlots();
+      if (chain === "tiv_taam" || chain === "freshmarket") return sp.getSelfpointDeliverySlots(chain, { city });
+      return hh.getHaziHinamDeliverySlots();
+    }),
+  );
+
+  server.tool(
+    "grocery_delivery_branches",
+    "Check delivery branches & city coverage for Tiv Taam or Freshmarket (e.g. 'תל אביב', 'חיפה'). No login required.",
+    {
+      chain: z.enum(["tiv_taam", "freshmarket"]).describe("Supermarket chain"),
+      city: z.string().default("").describe("City name in Hebrew (e.g. 'תל אביב')"),
+    },
+    wrap(({ chain, city }) => sp.findSelfpointBranches(chain, city)),
+  );
+
+  server.tool(
+    "grocery_live_search",
+    "Search a supermarket's live online catalog for real-time prices, stock status, product codes/IDs, and active sales.",
+    {
+      chain: z.enum(["rami_levy", "shufersal", "hazi_hinam", "victory", "tiv_taam", "freshmarket", "wolt_market"]).describe("Target online store"),
+      query: z.string().min(1).describe("Product name, barcode, or Rami Levy numeric product ID"),
+      store: z.string().optional().describe("Optional Rami Levy store ID override (defaults to your account's assigned store, RAMI_LEVY_STORE_ID, or '331') or Wolt Market venue slug (defaults to WOLT_MARKET_VENUE_SLUG)"),
+      branchId: z.number().int().optional().describe("Optional Tiv Taam / Freshmarket branch ID"),
+      limit: z.number().int().min(1).max(50).default(15),
+    },
+    wrap(({ chain, query, store, branchId, limit }) => {
+      if (chain === "rami_levy") return rl.searchRamiLevyCatalog(query, { store, limit });
+      if (chain === "shufersal") return sh.searchShufersalOnline(query, { limit });
+      if (chain === "hazi_hinam") return hh.searchHaziHinamOnline(query, { limit });
+      if (chain === "victory") return vic.searchVictoryOnline(query, { limit });
+      if (chain === "wolt_market") return wolt.searchWoltMarket(query, { venueSlug: store, limit });
+      return sp.searchSelfpointCatalog(chain, query, { branchId, limit });
+    }),
+  );
+
+  server.tool(
+    "selfpoint_my_coupons",
+    "View your personal coupons on Tiv Taam or Freshmarket (requires connected account).",
+    { chain: z.enum(["tiv_taam", "freshmarket"]) },
+    wrap(({ chain }) => sp.getSelfpointCoupons(chain)),
+  );
+
+  return server;
+}
+
+const isMain = Boolean(process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url));
+if (isMain && process.env.MCP_TRANSPORT === "http") {
+  const staticToken = process.env.MCP_AUTH_TOKEN && process.env.MCP_AUTH_TOKEN.length >= 16 ? process.env.MCP_AUTH_TOKEN : null;
+  const expectedStatic = staticToken ? Buffer.from(`Bearer ${staticToken}`) : null;
+  const expectedPath = staticToken ? Buffer.from(`/mcp/${staticToken}`) : null;
+  if (process.env.MCP_AUTH_TOKEN && !staticToken) console.error("MCP_AUTH_TOKEN is shorter than 16 characters and is ignored.");
+  if (!process.env.PUBLIC_URL) console.error("PUBLIC_URL is not set: OAuth links are built from the request's Host / X-Forwarded-Host headers. Set it when the server is reachable by others.");
+  const port = Number(process.env.PORT ?? 3000);
+  const faviconPng = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "favicon.png"));
+  const MAX_BODY = 1024 * 1024;
+
+  // Auto-sync all 8 chains on startup if DB has < 8 chains, and daily at SYNC_HOUR_IL (default 01:00 Asia/Jerusalem)
+  const syncHourRaw = process.env.SYNC_HOUR_IL ?? "1";
+  const syncHour = syncHourRaw === "off" || syncHourRaw === "false" ? -1 : Number(syncHourRaw);
+  const runBgSync = () => {
+    syncAll()
+      .then((res) => console.error(`Background ${ALL_CHAINS.length}-chain sync:`, JSON.stringify(res.map((r) => ({ chain: r.chain, items: r.itemCount, promos: r.promoCount, error: r.error })))))
+      .catch((e) => console.error("Background sync error:", e));
+  };
+  if (getSyncStatus(getDb()).length < ALL_CHAINS.length) setTimeout(runBgSync, 2000).unref();
+  if (Number.isInteger(syncHour) && syncHour >= 0 && syncHour <= 23) {
+    const ilFmt = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Jerusalem",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      hour12: false,
+    });
+    const getIlDayHour = () => {
+      const parts = Object.fromEntries(ilFmt.formatToParts(new Date()).map((p) => [p.type, p.value]));
+      return { day: `${parts.year}-${parts.month}-${parts.day}`, hour: Number(parts.hour) % 24 };
+    };
+    let lastScheduledDay = getIlDayHour().hour >= syncHour ? getIlDayHour().day : "";
+    console.error(`Daily auto-sync scheduled at ${String(syncHour).padStart(2, "0")}:00 Asia/Jerusalem`);
+    setInterval(() => {
+      const { day, hour } = getIlDayHour();
+      if (hour === syncHour && lastScheduledDay !== day) {
+        lastScheduledDay = day;
+        runBgSync();
+      }
+    }, 60_000).unref();
+  }
+
+  const readJsonBody = (req) =>
+    new Promise((resolve, reject) => {
+      const chunks = [];
+      let size = 0;
+      req.on("data", (c) => {
+        const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+        size += buf.length;
+        if (size > MAX_BODY) {
+          req.destroy();
+          const err = new Error("Payload too large");
+          err.status = 413;
+          reject(err);
+          return;
+        }
+        chunks.push(buf);
+      });
+      req.on("end", () => {
+        const d = Buffer.concat(chunks).toString("utf8");
+        if (!d) return resolve(undefined);
+        try {
+          resolve(JSON.parse(d));
+        } catch {
+          const err = new Error("Invalid JSON");
+          err.status = 400;
+          reject(err);
+        }
+      });
+      req.on("error", reject);
+    });
+
+  http
+    .createServer(async (req, res) => {
+      const start = Date.now();
+      res.on("finish", () => {
+        const rawPath = (req.url || "/").split("?")[0];
+        const safePath = rawPath.startsWith("/mcp/") ? "/mcp/[redacted]" : rawPath;
+        console.error(`${req.method} ${safePath} -> ${res.statusCode} (${Date.now() - start}ms) ua=${req.headers["user-agent"] ?? "-"}`);
+      });
+      try {
+        const url = new URL(req.url, "http://x");
+        if (url.pathname === "/healthz") {
+          res.writeHead(200, { "X-Build-Sha": BUILD_SHA, "X-Started-At": STARTED_AT });
+          return void res.end("ok");
+        }
+        if (
+          (req.method === "GET" || req.method === "HEAD") &&
+          (url.pathname === "/favicon.ico" || url.pathname === "/favicon.png" || url.pathname === "/apple-touch-icon.png")
+        ) {
+          res.writeHead(200, { "Content-Type": "image/png", "Cache-Control": "public, max-age=86400", "Content-Length": faviconPng.length });
+          return void res.end(req.method === "HEAD" ? undefined : faviconPng);
+        }
+        if (await oauth.handleOAuthRequest(req, res, url)) return;
+
+        const givenPath = Buffer.from(url.pathname);
+        const isStaticPath = Boolean(expectedPath && givenPath.length === expectedPath.length && crypto.timingSafeEqual(givenPath, expectedPath));
+        if (!isStaticPath && url.pathname !== "/mcp") return void res.writeHead(404).end();
+
+        const authHeader = req.headers.authorization ?? "";
+        const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+        const oauthCtx = bearer ? oauth.lookupAccessToken(bearer, req) : null;
+        const staticHeaderOk =
+          expectedStatic &&
+          Buffer.byteLength(authHeader) === expectedStatic.length &&
+          crypto.timingSafeEqual(Buffer.from(authHeader), expectedStatic);
+
+        if (!oauthCtx && !staticHeaderOk && !isStaticPath) {
+          res.writeHead(401, {
+            "WWW-Authenticate": oauth.wwwAuthenticateHeader(req),
+            ...oauth.corsHeaders(),
+            "Content-Type": "application/json",
+          });
+          return void res.end(req.method === "HEAD" ? undefined : JSON.stringify({ error: "unauthorized" }));
+        }
+
+        // Attach CORS & build metadata headers to all authenticated /mcp responses
+        for (const [k, v] of Object.entries(oauth.corsHeaders())) res.setHeader(k, v);
+        res.setHeader("X-Build-Sha", BUILD_SHA);
+        res.setHeader("X-Started-At", STARTED_AT);
+
+        if (req.method === "HEAD" || req.method === "DELETE") {
+          return void res.writeHead(200).end();
+        }
+        if (req.method !== "POST" && req.method !== "GET") {
+          return void res.writeHead(405, { Allow: "GET, POST, DELETE, HEAD, OPTIONS" }).end();
+        }
+
+        // Normalize Accept header for non-SDK clients (e.g. Grok) that send Accept: application/json or */*
+        if (req.method === "POST") {
+          const acc = (req.headers.accept || "").toLowerCase();
+          if (!acc.includes("application/json") || !acc.includes("text/event-stream")) {
+            req.headers.accept = "application/json, text/event-stream";
+          }
+        }
+
+        const body = req.method === "POST" ? await readJsonBody(req) : undefined;
+        const runMcp = async () => {
+          const server = createServer();
+          const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+          res.on("close", () => { transport.close(); server.close(); });
+          await server.connect(transport);
+          await transport.handleRequest(req, res, body);
+        };
+        await runWithUserSession(oauthCtx ?? oauth.staticSession(req), runMcp);
+      } catch (e) {
+        if (e?.status && !res.headersSent) {
+          return void res.writeHead(e.status, { "Content-Type": "application/json" }).end(JSON.stringify({ error: e.message }));
+        }
+        console.error(e);
+        if (!res.headersSent) res.writeHead(500).end("error");
+      }
+    })
+    .listen(port, () => console.error(`il-grocery-mcp (streamable http + oauth 2.1) on :${port}`));
+} else if (isMain) {
+  await createServer().connect(new StdioServerTransport());
+}

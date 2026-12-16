@@ -1,0 +1,10 @@
+node_modules
+.git
+.github
+.env
+.env.*
+data
+*.sqlite
+*.db
+test
+AGENTS.md

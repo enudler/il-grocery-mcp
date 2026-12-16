@@ -1,0 +1,165 @@
+import { getUserSession, getConnectLink } from "./session.js";
+
+const PROXY_BASE = "https://shop.hazi-hinam.co.il/proxy";
+const API_BASE = `${PROXY_BASE}/api`;
+export const HAZI_HINAM_CHECKOUT_URL = "https://shop.hazi-hinam.co.il/checkout";
+const UA = "Mozilla/5.0 (il-grocery-mcp)";
+const TIMEOUT_MS = 15_000;
+
+function authError(reason) {
+  const link = getConnectLink();
+  const action = link
+    ? `Open this one-time link to sign in to Hazi Hinam (no need to re-add the MCP): ${link}`
+    : "Connect your Hazi Hinam account via OAuth.";
+  return new Error(`${reason} ${action}`);
+}
+
+function getAuth() {
+  const sess = getUserSession().hazi_hinam ?? {};
+  if (!sess.authCookie) throw authError("Hazi Hinam is not connected for this session.");
+  return sess;
+}
+
+// Password login needs a browser-solved reCAPTCHA, so the user pastes the site's HttpOnly H_Authentication cookie.
+// ponytail: no refresh; the cookie lasts ~6 months, re-paste when it expires.
+export async function verifyHaziHinamCookie(pasted) {
+  const auth = { authCookie: pasted.match(/H_Authentication=([^;\s]+)/)?.[1] ?? pasted };
+  const info = await hhRequest("user/info", { auth });
+  if (!info?.Results?.UserInfo) throw new Error("That Hazi Hinam cookie is not from a logged-in session. Log in on the site and copy H_Authentication again.");
+  return auth;
+}
+
+async function hhRequest(path, { method = "GET", body, auth = getAuth() } = {}) {
+  const res = await fetch(`${API_BASE}/${path}`, {
+    method,
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+    headers: {
+      "User-Agent": UA,
+      Accept: "application/json",
+      "Content-Type": "application/json; charset=utf-8",
+      Cookie: `H_Authentication=${auth.authCookie}`,
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  const text = await res.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    // non-JSON
+  }
+  if (res.status === 401 || res.status === 403) {
+    throw authError("Your Hazi Hinam session expired.");
+  }
+  if (!res.ok) {
+    throw new Error(`Hazi Hinam API HTTP ${res.status}: ${json?.Message ?? json?.message ?? text.slice(0, 120)}`);
+  }
+  return json;
+}
+
+function mapItem(it) {
+  return {
+    id: String(it.Id),
+    barcode: String(it.BarKod ?? ""),
+    name: it.Name ?? "",
+    price: Number(it.Price_NET) || null,
+    quantityType: it.Cart?.ItemQuantityType ?? it.ItemQuantityTypes?.Types?.[0]?.Type ?? 1,
+  };
+}
+
+export async function searchHaziHinamOnline(query, { limit = 15 } = {}) {
+  const data = await hhRequest("item/getItemsBySearch", {
+    method: "POST",
+    body: {
+      Paging: { Page: 1, PageSize: limit },
+      Object: { SearchPhrase: query, SearchPhrases: [], ItemGroupping: false },
+    },
+  });
+  const items = (data?.Results?.Items ?? []).slice(0, limit).map((it) => ({
+    ...mapItem(it),
+    inStock: it.IsInStock ?? "unknown",
+    stockSource: "live_api",
+    rawStockStatus: { IsInStock: it.IsInStock ?? null },
+  }));
+  return { chain: "hazi_hinam", total: items.length, items };
+}
+
+export async function getHaziHinamDeliverySlots() {
+  const data = await hhRequest("delivery/getNextDeliveries");
+  const raw = data?.Results ?? data?.Deliveries ?? (Array.isArray(data) ? data : []);
+  const list = Array.isArray(raw) ? raw : Object.values(raw).flat();
+  const slots = list
+    .filter((s) => s && s.IsAvailable !== false && s.Available !== false)
+    .slice(0, 40)
+    .map((s) => ({
+      code: String(s.Id ?? s.DeliveryId ?? s.SlotId ?? ""),
+      date: s.Date ?? s.DeliveryDate ?? null,
+      from: s.FromHour ?? s.StartTime ?? null,
+      to: s.ToHour ?? s.EndTime ?? null,
+      fee: s.Price ?? s.DeliveryPrice ?? null,
+    }));
+  return { chain: "hazi_hinam", availableCount: slots.length, slots };
+}
+
+export async function getHaziHinamOrders({ limit = 10 } = {}) {
+  const data = await hhRequest("order/history");
+  const rows = data?.Results ?? data?.Orders ?? (Array.isArray(data) ? data : []);
+  return {
+    chain: "hazi_hinam",
+    total: rows.length,
+    orders: rows.slice(0, limit).map((o) => ({
+      orderId: String(o.OrderId ?? o.Id ?? ""),
+      status: o.StatusName ?? o.Status ?? null,
+      createdAt: o.OrderDate ?? o.CreatedDate ?? null,
+      deliveryDate: o.DeliveryDate ?? null,
+      totalPrice: Number(o.TotalPrice ?? o.Total ?? 0) || null,
+      itemCount: o.ItemsCount ?? o.Items?.length ?? null,
+    })),
+  };
+}
+
+export async function getHaziHinamCart() {
+  const data = await hhRequest("item/getItemsInCart");
+  const items = (data?.Results?.CartItems?.Items ?? []).map((it) => ({
+    ...mapItem(it),
+    quantity: it.Cart?.Quantity ?? 0,
+    lineTotal: it.Calculated_Price_NET ?? null,
+  }));
+  return {
+    chain: "hazi_hinam",
+    itemCount: items.length,
+    subtotal: Math.round(items.reduce((sum, it) => sum + (it.lineTotal ?? 0), 0) * 100) / 100,
+    items,
+    checkoutUrl: HAZI_HINAM_CHECKOUT_URL,
+  };
+}
+
+// The site's endpoint sets an absolute quantity; 0 removes the item.
+async function setCartQuantity({ id, quantity, quantityType = 1 }) {
+  const data = await hhRequest("item/addItemToCart", {
+    method: "POST",
+    body: { Object: { ItemId: Number(id), Quantity: quantity, Type: quantityType, IsCalculateCart: true } },
+  });
+  if (!data?.IsOK) throw new Error(`Hazi Hinam cart update failed: ${data?.ErrorResponse?.ErrorDescription ?? "unknown error"}`);
+}
+
+export async function addToHaziHinamCart(items) {
+  const inCart = new Map((await getHaziHinamCart()).items.map((it) => [it.id, it.quantity]));
+  for (const it of items) {
+    await setCartQuantity({ ...it, quantity: it.quantity + (inCart.get(String(it.id)) ?? 0) });
+  }
+  return getHaziHinamCart();
+}
+
+export async function removeFromHaziHinamCart(ids) {
+  const wanted = new Set(ids.map(String));
+  for (const it of (await getHaziHinamCart()).items) {
+    if (wanted.has(it.id)) await setCartQuantity({ ...it, quantity: 0 });
+  }
+  return getHaziHinamCart();
+}
+
+export async function clearHaziHinamCart() {
+  await hhRequest("item/removeItemsInCart", { method: "DELETE" });
+  return { chain: "hazi_hinam", cleared: true, checkoutUrl: HAZI_HINAM_CHECKOUT_URL };
+}
