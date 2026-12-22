@@ -66,7 +66,7 @@ export async function loginShufersal(email, password) {
     throw new Error("Shufersal login did not complete (check credentials or 2FA)");
   }
   const csrf2 = html3.match(/name="_csrf"\s+content="([^"]+)"/)?.[1] || csrf1;
-  return { cookie: cookieHdr(), csrfToken: csrf2, email };
+  return { cookie: cookieHdr(), csrfToken: csrf2 };
 }
 
 function getShufersalAuth() {

@@ -96,7 +96,6 @@ export async function loginSelfpoint(chain, username, password) {
     cookie,
     userId,
     branchId: json?.branchId ?? json?.user?.branchId ?? cfg.defaultBranch,
-    email: username,
   };
 }
 

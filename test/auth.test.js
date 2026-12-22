@@ -134,6 +134,46 @@ test("tools that can change a delivery window or an order are not advertised as 
   await client.close();
 });
 
+test("tools that change a supermarket account refuse unless GROCERY_ALLOW_WRITES=true", async (t) => {
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  const { createServer } = await import("../src/index.js");
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    throw new Error("no network in tests");
+  };
+  t.after(() => {
+    globalThis.fetch = realFetch;
+    delete process.env.GROCERY_ALLOW_WRITES;
+  });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "t", version: "0" });
+  await Promise.all([createServer().connect(a), client.connect(b)]);
+  const call = async (name, args) => {
+    const r = await client.callTool({ name, arguments: args });
+    return { isError: r.isError, text: r.content[0].text };
+  };
+  const writes = [
+    ["grocery_clear_cart", { chain: "shufersal" }],
+    ["grocery_fill_cart", { chain: "shufersal", items: [{ query: "חלב" }] }],
+    ["grocery_remove_from_cart", { chain: "shufersal", productCodes: ["P_1"] }],
+    ["grocery_update_cart_item", { chain: "shufersal", productCode: "P_1", quantity: 2 }],
+    ["grocery_delivery_slots", { chain: "shufersal", selectSlotCode: "123" }],
+    ["grocery_order_details", { chain: "shufersal", orderId: "1", action: "open_for_edit" }],
+  ];
+
+  for (const [name, args] of writes) {
+    const r = await call(name, args);
+    assert.equal(r.isError, true, name);
+    assert.match(r.text, /GROCERY_ALLOW_WRITES/, name);
+  }
+  assert.doesNotMatch((await call("grocery_order_details", { chain: "shufersal", orderId: "1" })).text, /GROCERY_ALLOW_WRITES/);
+
+  process.env.GROCERY_ALLOW_WRITES = "true";
+  assert.doesNotMatch((await call("grocery_clear_cart", { chain: "shufersal" })).text, /GROCERY_ALLOW_WRITES/);
+  await client.close();
+});
+
 test("the token store is capped by dropping what expires soonest", async () => {
   const { dropSoonestToExpire } = await import("../src/oauth.js");
   const map = { old: { expiresAt: 1 }, newest: { expiresAt: 3 }, mid: { expiresAt: 2 } };

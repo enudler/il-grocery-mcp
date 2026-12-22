@@ -49,6 +49,14 @@ const wrap = (fn) => async (args) => {
   }
 };
 
+const WRITES_OFF_NOTE = " Off unless the server sets GROCERY_ALLOW_WRITES=true.";
+
+function requireWrites() {
+  if (process.env.GROCERY_ALLOW_WRITES !== "true") {
+    throw new Error("Changing a supermarket account (cart, delivery slot, order edit) is turned off on this server. The server owner can turn it on with GROCERY_ALLOW_WRITES=true.");
+  }
+}
+
 const parsePositiveIntId = (raw, label) => {
   const n = Number(raw);
   if (!Number.isInteger(n) || n <= 0) throw new Error(`Invalid ${label} numeric product ID: "${raw}"`);
@@ -718,7 +726,7 @@ export function createServer() {
 
   server.tool(
     "grocery_fill_cart",
-    "Fill a live online cart at Rami Levy, Shufersal Online, Hazi Hinam, Tiv Taam, or Freshmarket from a shopping list and return the direct checkout URL so the user can pick a delivery slot and pay. Defaults to mode='merge' (adds into existing cart); pass mode='replace' to clear the cart first. Always confirm the item list with the user first.",
+    "Fill a live online cart at Rami Levy, Shufersal Online, Hazi Hinam, Tiv Taam, or Freshmarket from a shopping list and return the direct checkout URL so the user can pick a delivery slot and pay. Defaults to mode='merge' (adds into existing cart); pass mode='replace' to clear the cart first. Always confirm the item list with the user first." + WRITES_OFF_NOTE,
     {
       chain: z.enum(["rami_levy", "shufersal", "hazi_hinam", "tiv_taam", "freshmarket"]).describe("Target online store to fill cart at"),
       store: z.string().optional().describe("Optional Rami Levy store ID override (defaults to your account's assigned store, RAMI_LEVY_STORE_ID, or '331')"),
@@ -733,6 +741,7 @@ export function createServer() {
       ).min(1).max(200),
     },
     wrap(async ({ chain, store, mode, items }) => {
+      requireWrites();
       const db = getDb();
       const added = [];
       const notFound = [];
@@ -994,13 +1003,14 @@ export function createServer() {
 
   server.tool(
     "grocery_remove_from_cart",
-    "Remove one or more items from your online basket at Shufersal Online, Rami Levy, Hazi Hinam, Tiv Taam, or Freshmarket. Confirm with the user first.",
+    "Remove one or more items from your online basket at Shufersal Online, Rami Levy, Hazi Hinam, Tiv Taam, or Freshmarket. Confirm with the user first." + WRITES_OFF_NOTE,
     {
       chain: z.enum(["shufersal", "rami_levy", "hazi_hinam", "tiv_taam", "freshmarket"]).describe("Supermarket chain"),
       productCodes: z.array(z.string().min(1)).min(1).max(200).describe("Product codes/IDs to remove"),
       store: z.string().optional().describe("Optional Rami Levy store ID override (defaults to your account's assigned store, RAMI_LEVY_STORE_ID, or '331')"),
     },
     wrap(async ({ chain, productCodes, store }) => {
+      requireWrites();
       if (chain === "rami_levy") {
         return rl.removeFromRamiLevyCart(store, productCodes.map((c) => parsePositiveIntId(c, "Rami Levy")));
       }
@@ -1020,7 +1030,7 @@ export function createServer() {
 
   server.tool(
     "grocery_update_cart_item",
-    "Update an item's quantity in your online basket (0 removes it). Confirm with the user first.",
+    "Update an item's quantity in your online basket (0 removes it). Confirm with the user first." + WRITES_OFF_NOTE,
     {
       chain: z.enum(["shufersal", "rami_levy", "tiv_taam", "freshmarket"]).describe("Supermarket chain"),
       productCode: z.string().min(1).describe("Product code (Shufersal) or numeric product ID (Rami Levy / Tiv Taam / Freshmarket)"),
@@ -1028,6 +1038,7 @@ export function createServer() {
       store: z.string().optional().describe("Optional Rami Levy store ID override"),
     },
     wrap(({ chain, productCode, quantity, store }) => {
+      requireWrites();
       if (chain === "shufersal") return sh.updateShufersalCartItem(productCode, quantity);
       if (chain === "tiv_taam" || chain === "freshmarket") {
         return sp.updateSelfpointCartItem(chain, parsePositiveIntId(productCode, chain), quantity);
@@ -1038,11 +1049,12 @@ export function createServer() {
 
   server.tool(
     "grocery_clear_cart",
-    "Delete / clear your entire online shopping basket at Shufersal Online, Rami Levy, Hazi Hinam, Tiv Taam, or Freshmarket. Always confirm with the user before clearing their cart.",
+    "Delete / clear your entire online shopping basket at Shufersal Online, Rami Levy, Hazi Hinam, Tiv Taam, or Freshmarket. Always confirm with the user before clearing their cart." + WRITES_OFF_NOTE,
     {
       chain: z.enum(["shufersal", "rami_levy", "hazi_hinam", "tiv_taam", "freshmarket"]).describe("Supermarket chain whose basket to clear"),
     },
     wrap(({ chain }) => {
+      requireWrites();
       if (chain === "shufersal") return sh.clearShufersalCart();
       if (chain === "rami_levy") return rl.clearRamiLevyCart();
       if (chain === "hazi_hinam") return hh.clearHaziHinamCart();
@@ -1065,13 +1077,14 @@ export function createServer() {
 
   server.tool(
     "grocery_order_details",
-    "Get the full itemized product list of a specific past or active order. On Shufersal and Rami Levy, pass action='open_for_edit' to load an active order into your cart for editing, or action='cancel_edit' to exit edit mode. Both change the account: confirm with the user first.",
+    "Get the full itemized product list of a specific past or active order. On Shufersal and Rami Levy, pass action='open_for_edit' to load an active order into your cart for editing, or action='cancel_edit' to exit edit mode. Both change the account: confirm with the user first." + WRITES_OFF_NOTE,
     {
       chain: z.enum(["shufersal", "rami_levy", "tiv_taam", "freshmarket"]).describe("Supermarket chain"),
       orderId: z.string().min(1).describe("Order ID from grocery_my_orders"),
       action: z.enum(["view", "open_for_edit", "cancel_edit"]).default("view").describe("'view' (default) returns order details; 'open_for_edit' loads an active Shufersal/Rami Levy order into your cart for editing; 'cancel_edit' discards edit mode"),
     },
     wrap(({ chain, orderId, action }) => {
+      if (action !== "view") requireWrites();
       if (action === "open_for_edit") {
         if (chain === "rami_levy") return rl.openRamiLevyOrderForEdit(orderId);
         if (chain === "shufersal") return sh.openShufersalOrderForEdit(orderId);
@@ -1126,7 +1139,7 @@ export function createServer() {
   // ---- Unified Shipping / Delivery Slots & Branches ----
   server.tool(
     "grocery_delivery_slots",
-    "Check available home delivery time slots and fees for Shufersal Online, Rami Levy, Hazi Hinam, Tiv Taam, or Freshmarket. On Shufersal and Rami Levy, pass selectSlotCode (and optional orderId on Shufersal for an active order) to book/change your delivery window. Booking or changing a slot changes the account (and can change the fee of a placed order): confirm the exact slot with the user first.",
+    "Check available home delivery time slots and fees for Shufersal Online, Rami Levy, Hazi Hinam, Tiv Taam, or Freshmarket. On Shufersal and Rami Levy, pass selectSlotCode (and optional orderId on Shufersal for an active order) to book/change your delivery window. Booking or changing a slot changes the account (and can change the fee of a placed order): confirm the exact slot with the user first." + WRITES_OFF_NOTE,
     {
       chain: z.enum(["shufersal", "rami_levy", "hazi_hinam", "tiv_taam", "freshmarket"]).describe("Supermarket chain"),
       city: z.string().optional().describe("Optional Hebrew city name for Tiv Taam / Freshmarket (e.g. 'תל אביב', 'חיפה')"),
@@ -1135,6 +1148,7 @@ export function createServer() {
     },
     wrap(({ chain, city, selectSlotCode, orderId }) => {
       if (selectSlotCode) {
+        requireWrites();
         if (chain === "shufersal") return sh.selectShufersalDeliverySlot(selectSlotCode, { orderId });
         if (chain === "rami_levy") return rl.selectRamiLevyDeliverySlot(selectSlotCode);
         throw new Error(`Selecting/booking a delivery slot via MCP is currently supported on Shufersal and Rami Levy (not ${chain}).`);

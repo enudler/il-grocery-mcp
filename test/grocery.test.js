@@ -2163,3 +2163,21 @@ test("Selfpoint strict barcode/non-organic matcher, Shufersal slot Israel-time f
   assert.deepEqual(parseRamiLevySlotCode("2026-12-15|54"), { supplyDate: "2026-12-15", stripId: 54 });
   assert.throws(() => parseRamiLevySlotCode("bad-code"), /Invalid Rami Levy slotCode/);
 });
+
+test("parallel syncs of the same chain share one download", async (t) => {
+  const { syncAll } = await import("../src/feeds.js");
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    throw new Error("no network in tests");
+  };
+  t.after(() => (globalThis.fetch = realFetch));
+  const db = initDb(":memory:");
+  const [first, second] = await Promise.all([syncAll({ chains: ["wolt_market"], db }), syncAll({ chains: ["wolt_market"], db })]);
+  assert.equal(calls, 1);
+  assert.match(first[0].error, /no network/);
+  assert.deepEqual(second, first);
+  await syncAll({ chains: ["wolt_market"], db });
+  assert.equal(calls, 2);
+});

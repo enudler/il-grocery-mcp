@@ -201,14 +201,17 @@ function unzipFirstEntry(buf) {
   const dataStart = localOff + 30 + nameLen + extraLen;
   const slice = compSize > 0 ? buf.subarray(dataStart, dataStart + compSize) : buf.subarray(dataStart);
   if (method === 0) return slice;
-  if (method === 8) return zlib.inflateRawSync(slice);
+  if (method === 8) return zlib.inflateRawSync(slice, { maxOutputLength: MAX_XML_BYTES });
   throw new Error(`Unsupported ZIP compression method ${method}`);
 }
+
+// ponytail: generous unmeasured cap; it only stops a tiny archive from inflating to gigabytes. Raise it if a real feed hits it.
+const MAX_XML_BYTES = 256 * 1024 * 1024;
 
 export function decodeXmlBuffer(buf) {
   let raw = buf;
   if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
-    raw = zlib.gunzipSync(buf);
+    raw = zlib.gunzipSync(buf, { maxOutputLength: MAX_XML_BYTES });
   } else if (buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04) {
     raw = unzipFirstEntry(buf);
   }
@@ -648,31 +651,26 @@ async function fetchChainFeed(chain, storeId) {
   throw new Error(`Unknown chain: ${chain}`);
 }
 
-let activeSyncPromise = null;
+async function syncChain(chain, storeId, db) {
+  try {
+    const { priceData, promos } = await fetchChainFeed(chain, storeId);
+    const meta = upsertChainPrices(db, priceData);
+    const promoCount = promos && promos.length ? upsertChainPromos(db, { chain, promos }) : promos === null ? null : 0;
+    return { ...meta, promoCount };
+  } catch (e) {
+    return { chain, error: String(e?.message ?? e) };
+  }
+}
+
+// Any caller (scheduler, every hosted guest) joins a chain sync already running instead of starting another download.
+const inFlight = new Map();
 
 export async function syncAll({ chains = ALL_CHAINS, stores = {}, db = getDb() } = {}) {
-  const isFullDefaultSync = chains === ALL_CHAINS && !Object.keys(stores).length;
-  if (activeSyncPromise && isFullDefaultSync) return activeSyncPromise;
-
-  const run = async () => {
-    const results = [];
-    for (const chain of chains) {
-      try {
-        const { priceData, promos } = await fetchChainFeed(chain, stores[chain]);
-        const meta = upsertChainPrices(db, priceData);
-        const promoCount = promos && promos.length ? upsertChainPromos(db, { chain, promos }) : promos === null ? null : 0;
-        results.push({ ...meta, promoCount });
-      } catch (e) {
-        results.push({ chain, error: String(e?.message ?? e) });
-      }
-    }
-    return results;
-  };
-  const promise = run();
-  if (isFullDefaultSync) {
-    activeSyncPromise = promise.finally(() => {
-      activeSyncPromise = null;
-    });
+  const results = [];
+  for (const chain of chains) {
+    const key = `${chain}:${stores[chain] ?? ""}`;
+    if (!inFlight.has(key)) inFlight.set(key, syncChain(chain, stores[chain], db).finally(() => inFlight.delete(key)));
+    results.push(await inFlight.get(key));
   }
-  return promise;
+  return results;
 }
