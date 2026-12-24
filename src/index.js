@@ -93,6 +93,20 @@ async function liveStockVerifier(cand) {
   return { inStock: match.inStock ?? "unknown", stockSource: "live_api", rawStockStatus: match.rawStockStatus };
 }
 
+// verifyCandidatesStock swallows errors, so an expired sign-in is noted here for the answer to report.
+function stockVerifier() {
+  let expired;
+  const verifier = async (cand) => {
+    try {
+      return await liveStockVerifier(cand);
+    } catch (e) {
+      if (e instanceof hh.HaziHinamSignInError) expired = e.message;
+      throw e;
+    }
+  };
+  return { verifier, signInNote: () => (expired ? { haziHinamSignIn: expired } : {}) };
+}
+
 async function applyVerifyStockToComparison(comparison) {
   const swapEntries = [];
   for (const row of comparison?.items ?? []) {
@@ -102,10 +116,12 @@ async function applyVerifyStockToComparison(comparison) {
   }
   const topSwaps = swapEntries.sort((a, b) => (b.swap.savingsVsChosen ?? 0) - (a.swap.savingsVsChosen ?? 0)).slice(0, 3);
   if (!topSwaps.length) return comparison;
+  const { verifier, signInNote } = stockVerifier();
   const { verified, filteredOutOfStock } = await verifyCandidatesStock(
     topSwaps.map((e) => ({ ...e.swap, chain: e.chain })),
-    { maxCheck: 3, concurrency: 3, verifier: liveStockVerifier },
+    { maxCheck: 3, concurrency: 3, verifier },
   );
+  Object.assign(comparison, signInNote());
   const byKey = new Map(verified.map((v) => [`${v.chain}:${v.barcode}`, v]));
   const oosKeys = new Set(filteredOutOfStock.map((v) => `${v.chain}:${v.barcode}`));
   for (const { cell, chain, swap } of topSwaps) {
@@ -423,13 +439,17 @@ export function createServer() {
 
   server.tool(
     "grocery_sync_status",
-    "Show when each supermarket chain was last synced, plus indexed item/promo counts and server build metadata.",
+    "Show when each supermarket chain was last synced, plus indexed item/promo counts and server build metadata. When Hazi Hinam is linked, also shows whether its sign-in still works, its expiry date if the cookie states one, and a warning from 14 days before.",
     {},
-    wrap(() => ({
-      buildSha: BUILD_SHA,
-      startedAt: STARTED_AT,
-      chains: getSyncStatus(getDb()),
-    })),
+    wrap(async () => {
+      const haziHinamSignIn = await hh.getHaziHinamSignInStatus();
+      return {
+        buildSha: BUILD_SHA,
+        startedAt: STARTED_AT,
+        chains: getSyncStatus(getDb()),
+        ...(haziHinamSignIn ? { haziHinamSignIn } : {}),
+      };
+    }),
   );
 
   server.tool(
@@ -530,10 +550,16 @@ export function createServer() {
 
       // Check live delivery slots for connected chains + city branches in parallel (best-effort)
       const sess = getUserSession();
+      let haziHinamSignIn;
       const [shSlots, rlSlots, hhSlots, ttBranches, fmBranches] = await Promise.all([
         sess.shufersal ? sh.getShufersalDeliverySlots().catch(() => null) : null,
         sess.ramiLevy ? rl.getRamiLevyDeliverySlots().catch(() => null) : null,
-        sess.hazi_hinam ? hh.getHaziHinamDeliverySlots().catch(() => null) : null,
+        sess.hazi_hinam
+          ? hh.getHaziHinamDeliverySlots().catch((e) => {
+              if (e instanceof hh.HaziHinamSignInError) haziHinamSignIn = e.message;
+              return null;
+            })
+          : null,
         city ? sp.findSelfpointBranches("tiv_taam", city).catch(() => null) : null,
         city ? sp.findSelfpointBranches("freshmarket", city).catch(() => null) : null,
       ]);
@@ -590,6 +616,7 @@ export function createServer() {
           ...(shSlots ? { shufersalEarliestSlot: shSlots.slots[0] ?? null, shufersalSlotCount: shSlots.availableCount } : {}),
           ...(rlSlots ? { ramiLevyEarliestSlot: rlSlots.slots[0] ?? null, ramiLevySlotCount: rlSlots.availableCount } : {}),
           ...(hhSlots ? { haziHinamEarliestSlot: hhSlots.slots[0] ?? null, haziHinamSlotCount: hhSlots.availableCount } : {}),
+          ...(haziHinamSignIn ? { haziHinamSignIn } : {}),
           ...(ttBranches ? { tivTaamCityMatches: ttBranches.matched } : {}),
           ...(fmBranches ? { freshmarketCityMatches: fmBranches.matched } : {}),
         },
@@ -694,13 +721,15 @@ export function createServer() {
       if (!getSyncStatus(db).length) return "No price data synced yet. Call grocery_sync_prices first.";
       const res = findCheaperAlternatives(db, query, { chain, quantity, includeClubPromos, includeCoupons, limit });
       if (!verifyStock || !res.alternatives.length) return res;
+      const { verifier, signInNote } = stockVerifier();
       const { verified, filteredOutOfStock } = await verifyCandidatesStock(res.alternatives, {
         maxCheck: 3,
         concurrency: 3,
-        verifier: liveStockVerifier,
+        verifier,
       });
       return {
         ...res,
+        ...signInNote(),
         alternatives: verified,
         ...(filteredOutOfStock.length ? { filteredOutOfStock } : {}),
       };
