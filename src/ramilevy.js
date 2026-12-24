@@ -394,7 +394,7 @@ export function diffCartMutation(requested, prevItems, nextItems, rawResponse = 
 
 export function formatRamiLevyCart(res, { storeId = null, storeSource = null, isClub = false } = {}) {
   const rawItems = Array.isArray(res?.items) ? res.items : [];
-  let deliveryFee = 0;
+  let deliveryFee = null; // stays null when the reply has no priced fee line: unknown, not free
   let deliveryCount = 0;
   const items = [];
 
@@ -403,7 +403,8 @@ export function formatRamiLevyCart(res, { storeId = null, storeSource = null, is
     const finalPrice = rawFinal !== null && rawFinal !== "" ? round2(Number(rawFinal)) : null;
     const price = it.price !== undefined && it.price !== null ? round2(Number(it.price)) : null;
     if (isDeliveryFeeItem(it)) {
-      deliveryFee = round2(deliveryFee + (finalPrice ?? price ?? 0));
+      const amount = finalPrice ?? price;
+      if (amount !== null) deliveryFee = round2((deliveryFee ?? 0) + amount);
       deliveryCount += Number(it.quantity) || 1;
       continue;
     }
@@ -422,7 +423,7 @@ export function formatRamiLevyCart(res, { storeId = null, storeSource = null, is
   }
 
   const subtotal = round2(Number(res?.price ?? 0));
-  const totalWithDelivery = round2(subtotal + deliveryFee);
+  const totalWithDelivery = round2(subtotal + (deliveryFee ?? 0));
   const rawQty = Number(res?.quantity ?? 0);
   const quantity = deliveryCount > 0 ? Math.max(0, rawQty - deliveryCount) : rawQty || items.length;
 
@@ -455,7 +456,7 @@ export async function getRamiLevyCart(store) {
       storeSource,
       isClub: Boolean(isClub),
       subtotal: 0,
-      deliveryFee: 0,
+      deliveryFee: null,
       totalWithDelivery: 0,
       price: 0,
       discount: 0,

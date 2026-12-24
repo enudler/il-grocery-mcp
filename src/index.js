@@ -23,7 +23,8 @@ import {
   cleanQueryForTextSearch,
   stripBrands,
   extractQuerySize,
-  estimateDeliveryFee,
+  quoteDelivery,
+  rankChains,
   isUniversalBarcode,
   normalizeUnit,
 } from "./db.js";
@@ -354,8 +355,8 @@ async function mergeLiveRamiLevyIntoComparison(db, items, comparison, { store } 
     }
   }
 
-  const estimatedDeliveryFee = estimateDeliveryFee("rami_levy", total);
-  const landedTotal = round2(total + estimatedDeliveryFee);
+  const quote = quoteDelivery("rami_levy", total);
+  const landedTotal = round2(total + quote.estimatedDeliveryFee);
   const existingIdx = comparison.chains.findIndex((c) => c.chain === "rami_levy");
   const rlEntry = {
     chain: "rami_levy",
@@ -377,49 +378,16 @@ async function mergeLiveRamiLevyIntoComparison(db, items, comparison, { store } 
     onlineDelivery: true,
     speedTier: "same_or_next_day",
     typicalSpeed: "Same/next day",
-    estimatedDeliveryFee,
+    ...quote,
     landedTotal,
   };
   if (existingIdx >= 0) comparison.chains[existingIdx] = rlEntry;
   else comparison.chains.push(rlEntry);
 
-  // Recompute common-items intersection & rankings
-  const activeChains = comparison.chains.filter((c) => c.matched > 0).map((c) => c.chain);
-  const commonRows = activeChains.length
-    ? comparison.items.filter((row) => activeChains.every((c) => row.perChain[c] !== null && !row.perChain[c].sizeMismatch))
-    : [];
-  comparison.commonItemsCount = commonRows.length;
-  for (const cObj of comparison.chains) {
-    cObj.commonItemsCount = cObj.matched > 0 ? commonRows.length : 0;
-    cObj.commonItemsTotal =
-      commonRows.length > 0 && cObj.matched > 0
-        ? round2(commonRows.reduce((s, r) => s + r.perChain[cObj.chain].lineTotal, 0))
-        : null;
-    cObj.commonItemsLandedTotal =
-      cObj.commonItemsTotal !== null ? round2(cObj.commonItemsTotal + estimateDeliveryFee(cObj.chain, cObj.commonItemsTotal)) : null;
-  }
-  comparison.chains.sort((a, b) => b.matched - a.matched || a.landedTotal - b.landedTotal || a.total - b.total);
-  comparison.bestCoverageChain = comparison.chains[0]?.chain ?? null;
-  comparison.cheapestCommonChain =
-    commonRows.length > 0
-      ? [...comparison.chains]
-          .filter((c) => c.commonItemsLandedTotal !== null)
-          .sort((a, b) => a.commonItemsLandedTotal - b.commonItemsLandedTotal || a.commonItemsTotal - b.commonItemsTotal)[0]?.chain ?? null
-      : null;
-  const maxMatched = comparison.chains[0]?.matched ?? 0;
-  const fullCov = comparison.chains.filter((c) => items.length > 0 && c.matched === items.length);
-  const topCov = comparison.chains.filter((c) => maxMatched > 0 && c.matched === maxMatched);
+  const { cheapestChainNote, ...ranking } = rankChains(comparison.chains, comparison.items, items.length);
+  Object.assign(comparison, ranking);
   delete comparison.cheapestChainNote;
-  if (fullCov.length >= 2) {
-    comparison.cheapestChain = [...fullCov].sort((a, b) => a.landedTotal - b.landedTotal || a.total - b.total)[0].chain;
-  } else if (topCov.length >= 2) {
-    comparison.cheapestChain = [...topCov].sort((a, b) => a.landedTotal - b.landedTotal || a.total - b.total)[0].chain;
-  } else if (comparison.cheapestCommonChain) {
-    comparison.cheapestChain = comparison.cheapestCommonChain;
-    if (comparison.cheapestCommonChain !== comparison.bestCoverageChain) {
-      comparison.cheapestChainNote = `No two chains share full basket coverage; ranked by lowest commonItemsLandedTotal across ${comparison.commonItemsCount} common items (bestCoverageChain: ${comparison.bestCoverageChain}).`;
-    }
-  }
+  if (cheapestChainNote) comparison.cheapestChainNote = cheapestChainNote;
   return comparison;
 }
 
@@ -517,7 +485,7 @@ export function createServer() {
 
   server.tool(
     "grocery_compare_basket",
-    `Compare a full shopping list across all ${ALL_CHAINS.length} synced Israeli supermarkets. Includes landed cost (basket + estimated delivery fee), common-items totals, stock-up promo tips, split-basket savings alert, exact vs cheapest_alternative mode, promos, coupons, and unit prices.`,
+    `Compare a full shopping list across all ${ALL_CHAINS.length} synced Israeli supermarkets. Includes landed cost (basket + estimated delivery fee), common-items totals, stock-up promo tips, split-basket savings alert, exact vs cheapest_alternative mode, promos, coupons, and unit prices. Tell the user the date each delivery fee was checked, say when a fee is unverified, and warn when the basket is below a chain's minimum order.`,
     {
       items: z.array(
         z.object({
@@ -550,7 +518,7 @@ export function createServer() {
   // ---- Flagship "Pay Less & Get Quickly" Planner ----
   server.tool(
     "grocery_plan_shop",
-    "All-in-one shopping planner optimized for paying less and getting groceries quickly. Compares all Israeli delivery supermarkets (including express Wolt Market 20-40 min & AM:PM), computes landed cost (basket + delivery fee), exact vs private-label swap savings, stock-up promo tips, split-basket savings, and live delivery slots/branches.",
+    "All-in-one shopping planner optimized for paying less and getting groceries quickly. Compares all Israeli delivery supermarkets (including express Wolt Market 20-40 min & AM:PM), computes landed cost (basket + delivery fee), exact vs private-label swap savings, stock-up promo tips, split-basket savings, and live delivery slots/branches. Tell the user the date each delivery fee was checked, say when a fee is unverified, and warn when the basket is below a chain's minimum order.",
     {
       items: z
         .array(
@@ -583,7 +551,7 @@ export function createServer() {
       const bestExact = exact.chains[0] ?? null;
       const bestSmart = smart.chains[0] ?? null;
       const expressChains = smart.chains.filter((c) => c.speedTier === "express" && c.matched >= Math.ceil(list.length * 0.6));
-      const fastestExpress = expressChains[0] ?? null;
+      const fastestExpress = expressChains.find((c) => c.belowMinOrder !== true) ?? expressChains[0] ?? null;
 
       // Collect top stock-up promo tips across winning chain
       const stockUpTips = [];
@@ -617,11 +585,16 @@ export function createServer() {
         recommendationReason = `Fastest express delivery (${fastestExpress.typicalSpeed}).`;
       } else if (priority === "balanced" && fastestExpress && bestSmart) {
         const expressPremium = Math.round((fastestExpress.landedTotal - bestSmart.landedTotal) * 100) / 100;
-        if (expressPremium <= 20 && fastestExpress.matched >= bestSmart.matched) {
+        if (fastestExpress.belowMinOrder !== true && expressPremium <= 20 && fastestExpress.matched >= bestSmart.matched) {
           recommended = fastestExpress;
           recommendationReason = `Express delivery (${fastestExpress.typicalSpeed}) is only ₪${expressPremium} more than the cheapest supermarket.`;
         }
       }
+
+      if (recommended?.belowMinOrder === true) {
+        recommendationReason += ` The basket (₪${recommended.total}) is below the ₪${recommended.minOrder} minimum order, so it cannot be ordered as is.`;
+      }
+      const feeStatus = ({ deliveryFeeVerified, deliveryFeeCheckedAt, belowMinOrder }) => ({ deliveryFeeVerified, deliveryFeeCheckedAt, belowMinOrder });
 
       const sameMatchExactSmart = bestExact && bestSmart && bestExact.matched === bestSmart.matched;
       const sameMatchExpress = fastestExpress && bestSmart && fastestExpress.matched === bestSmart.matched;
@@ -634,6 +607,12 @@ export function createServer() {
               chain: recommended.chain,
               basketTotal: recommended.total,
               estimatedDeliveryFee: recommended.estimatedDeliveryFee,
+              deliveryFeeBasis: recommended.deliveryFeeBasis,
+              deliveryFeeSource: recommended.deliveryFeeSource,
+              ...feeStatus(recommended),
+              minOrder: recommended.minOrder,
+              minOrderCheckedAt: recommended.minOrderCheckedAt,
+              minOrderSource: recommended.minOrderSource,
               landedTotal: recommended.landedTotal,
               typicalSpeed: recommended.typicalSpeed,
               matched: recommended.matched,
@@ -642,20 +621,22 @@ export function createServer() {
             }
           : null,
         savingsSummary: {
-          bestExactSingle: bestExact ? { chain: bestExact.chain, matched: bestExact.matched, landedTotal: bestExact.landedTotal } : null,
-          bestWithSwaps: bestSmart ? { chain: bestSmart.chain, matched: bestSmart.matched, landedTotal: bestSmart.landedTotal } : null,
+          bestExactSingle: bestExact ? { chain: bestExact.chain, matched: bestExact.matched, landedTotal: bestExact.landedTotal, ...feeStatus(bestExact) } : null,
+          bestWithSwaps: bestSmart ? { chain: bestSmart.chain, matched: bestSmart.matched, landedTotal: bestSmart.landedTotal, ...feeStatus(bestSmart) } : null,
           swapSavings: sameMatchExactSmart ? Math.round((bestExact.landedTotal - bestSmart.landedTotal) * 100) / 100 : null,
           fastestExpress: fastestExpress
             ? {
                 chain: fastestExpress.chain,
                 matched: fastestExpress.matched,
                 landedTotal: fastestExpress.landedTotal,
+                ...feeStatus(fastestExpress),
                 typicalSpeed: fastestExpress.typicalSpeed,
                 premiumVsCheapest: sameMatchExpress ? Math.round((fastestExpress.landedTotal - bestSmart.landedTotal) * 100) / 100 : null,
               }
             : null,
         },
         topDeliveryChains: smart.chains.slice(0, 6),
+        ...(smart.cheapestChainNote ? { cheapestChainNote: smart.cheapestChainNote } : {}),
         ...(smart.splitBasketTip ? { splitBasketTip: smart.splitBasketTip } : {}),
         ...(stockUpTips.length ? { stockUpTips: stockUpTips.slice(0, 8) } : {}),
         liveDelivery: {
@@ -743,6 +724,7 @@ export function createServer() {
       return {
         stapleCount: staples.length,
         cheapestDeliveryChain: comp.cheapestChain,
+        ...(comp.cheapestChainNote ? { cheapestChainNote: comp.cheapestChainNote } : {}),
         topChains: comp.chains.slice(0, 5),
         activeDealsCount: deals.length,
         deals: deals.slice(0, 25),
