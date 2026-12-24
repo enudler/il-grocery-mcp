@@ -528,6 +528,8 @@ export function createServer() {
       const db = getDb();
       if (!getSyncStatus(db).length) return "No price data synced yet. Call grocery_sync_prices first.";
       let comp = compareBasket(db, items, { mode, deliveryOnly, channel, allowInStoreFallback, includeClubPromos, includeCoupons, compact });
+      // Read before the first await: a sync that finishes during a live lookup must not re-date these prices.
+      const status = getSyncStatus(db);
       if (includeLiveRamiLevy) {
         comp = await mergeLiveRamiLevyIntoComparison(db, items, comp, { store });
       }
@@ -542,11 +544,11 @@ export function createServer() {
         // The split tip is not recomputed after the live merge, so it still rests on synced Rami Levy prices.
         const tip = comp.splitBasketTip;
         const tipUsesRamiLevy = tip && [...tip.chains, tip.bestSingleChain].includes("rami_levy");
-        if (tipUsesRamiLevy && getSyncStatus(db).some((s) => s.chain === "rami_levy")) {
+        if (tipUsesRamiLevy && status.some((s) => s.chain === "rami_levy")) {
           synced["rami_levy (splitBasketTip)"] = "rami_levy";
         }
       }
-      return { ...priceFreshness(db, chains, { live, synced }), ...comp };
+      return { ...priceFreshness(db, chains, { live, synced, status }), ...comp };
     }),
   );
 
@@ -582,6 +584,8 @@ export function createServer() {
 
       const exact = compareBasket(db, list, { mode: "exact", deliveryOnly: true, channel, allowInStoreFallback, includeClubPromos, includeCoupons });
       const smart = compareBasket(db, list, { mode: "cheapest_alternative", deliveryOnly: true, channel, allowInStoreFallback, includeClubPromos, includeCoupons });
+      // Read before the first await: a sync that finishes during a slot or branch lookup must not re-date these prices.
+      const status = getSyncStatus(db);
 
       const bestExact = exact.chains[0] ?? null;
       const bestSmart = smart.chains[0] ?? null;
@@ -640,7 +644,7 @@ export function createServer() {
         .concat(smart.splitBasketTip?.chains ?? []);
 
       return {
-        ...priceFreshness(db, shownChains),
+        ...priceFreshness(db, shownChains, { status }),
         priority,
         itemCount: list.length,
         recommended: recommended

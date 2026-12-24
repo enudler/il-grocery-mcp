@@ -6,10 +6,11 @@ const STALE_AFTER = 48 * HOUR;
 /**
  * How old the prices in an answer are: the sync date per chain, and one warning for those over 48 hours.
  * `live` chains were read from the store just now. `synced` adds `{label: chain}` entries that always
- * use the stored date. It only reads: nothing is filtered or re-ranked.
+ * use the stored date. `status` is the sync status the prices were read under; a caller that awaits between
+ * reading prices and calling this must take it before the first await. It only reads: nothing is filtered or re-ranked.
  */
-export function priceFreshness(db, chains, { live = [], synced = {}, now = Date.now() } = {}) {
-  const syncedAt = new Map(getSyncStatus(db).map((s) => [s.chain, s.syncedAt]));
+export function priceFreshness(db, chains, { live = [], synced = {}, now = Date.now(), status = getSyncStatus(db) } = {}) {
+  const syncedAt = new Map(status.map((s) => [s.chain, s.syncedAt]));
   const pricesSyncedAt = {};
   const stale = [];
   const add = (label, chain) => {

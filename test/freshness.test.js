@@ -20,15 +20,15 @@ const BREAD = "7290000000102";
 const EGGS = "7290000000103";
 const BASKET = [{ query: MILK }, { query: BREAD }, { query: EGGS }];
 
-function seed(chain, [milk, bread, eggs]) {
+function seed(chain, [milk, bread, eggs], [milkCode, breadCode, eggsCode] = [MILK, BREAD, EGGS]) {
   upsertChainPrices(getDb(), {
     chain,
     storeId: "1",
     fileName: "made-up.gz",
     items: [
-      { barcode: MILK, name: "חלב בדיקה 1 ליטר", price: milk, quantity: 1, unitQty: "ליטר" },
-      { barcode: BREAD, name: "לחם בדיקה 750 גרם", price: bread, quantity: 750, unitQty: "גרם" },
-      { barcode: EGGS, name: "ביצים בדיקה 12 יחידות", price: eggs, quantity: 12, unitQty: "יחידות" },
+      { barcode: milkCode, name: "חלב בדיקה 1 ליטר", price: milk, quantity: 1, unitQty: "ליטר" },
+      { barcode: breadCode, name: "לחם בדיקה 750 גרם", price: bread, quantity: 750, unitQty: "גרם" },
+      { barcode: eggsCode, name: "ביצים בדיקה 12 יחידות", price: eggs, quantity: 12, unitQty: "יחידות" },
     ],
   });
 }
@@ -196,4 +196,51 @@ test("a split tip built on synced Rami Levy prices says how old they are", async
   assert.equal(r.pricesSyncedAt.rami_levy, "live");
   assert.ok(Date.now() - Date.parse(r.pricesSyncedAt["rami_levy (splitBasketTip)"]) > 3 * DAY);
   assert.match(r.stalePricesWarning, /rami_levy \(splitBasketTip\) \(3 days\)/);
+});
+
+test("a re-sync that finishes during a network call does not give old prices a new date", async (t) => {
+  let resynced = 0;
+  setup(t, async (url, init) => {
+    seed("victory", [60, 80, 130]);
+    seed("rami_levy", [50, 70, 90]);
+    resynced += 1;
+    return url === "https://www.rami-levy.co.il/api/catalog" ? ramiLevy(url, init) : new Response("{}");
+  });
+  for (const [name, args] of [
+    ["grocery_compare_basket", { items: BASKET, includeLiveRamiLevy: true, store: "331" }],
+    ["grocery_plan_shop", { items: BASKET, city: "עיר בדיקה" }],
+  ]) {
+    seed("victory", [6, 8, 13]);
+    age("victory", 300 * DAY + HOUR);
+    const before = resynced;
+    const r = await call(name, args);
+    assert.ok(resynced > before, `${name} made no network call`);
+    assert.ok(Date.now() - Date.parse(r.pricesSyncedAt.victory) > 300 * DAY, name);
+    assert.match(r.stalePricesWarning, /victory \(300 days\)/, name);
+  }
+});
+
+// The split tip draws only on the five best delivery chains, so bestExact is the way to get outside the first six.
+test("the plan dates a chain that appears only as bestExact, outside the first six", async (t) => {
+  setup(t);
+  // Six chains sell only cheaper equivalents, under other barcodes; one sells the exact ones at a higher price.
+  const equivalents = ["7290000000201", "7290000000202", "7290000000203"];
+  for (const chain of ["shufersal", "victory", "tiv_taam", "rami_levy", "carrefour", "keshet"]) {
+    seed(chain, [400, 400, 400], equivalents);
+  }
+  seed("hazi_hinam", [500, 500, 500]);
+  age("hazi_hinam", 3 * DAY + HOUR);
+  const r = await call("grocery_plan_shop", { items: BASKET, allowInStoreFallback: true });
+  assert.equal(r.savingsSummary.bestExactSingle.chain, "hazi_hinam");
+  assert.equal(r.topDeliveryChains.length, 6);
+  const elsewhere = [
+    r.recommended,
+    r.savingsSummary.bestWithSwaps,
+    r.savingsSummary.fastestExpress,
+    ...r.topDeliveryChains,
+  ].map((c) => c?.chain);
+  assert.equal(elsewhere.includes("hazi_hinam"), false);
+  assert.equal(r.splitBasketTip, undefined);
+  assert.ok(Date.now() - Date.parse(r.pricesSyncedAt.hazi_hinam) > 3 * DAY);
+  assert.equal(r.stalePricesWarning, "Prices older than 48 hours: hazi_hinam (3 days). They may have changed.");
 });
