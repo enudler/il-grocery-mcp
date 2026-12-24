@@ -564,6 +564,7 @@ export function createServer() {
             : null,
         },
         topDeliveryChains: smart.chains.slice(0, 6),
+        ...(smart.cheapestChainNote ? { cheapestChainNote: smart.cheapestChainNote } : {}),
         ...(smart.splitBasketTip ? { splitBasketTip: smart.splitBasketTip } : {}),
         ...(stockUpTips.length ? { stockUpTips: stockUpTips.slice(0, 8) } : {}),
         liveDelivery: {
@@ -650,6 +651,7 @@ export function createServer() {
       return {
         stapleCount: staples.length,
         cheapestDeliveryChain: comp.cheapestChain,
+        ...(comp.cheapestChainNote ? { cheapestChainNote: comp.cheapestChainNote } : {}),
         topChains: comp.chains.slice(0, 5),
         activeDealsCount: deals.length,
         deals: deals.slice(0, 25),
