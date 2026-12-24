@@ -254,10 +254,11 @@ async function setCartQuantity({ id, quantity, quantityType = 1 }) {
   if (!data?.IsOK) throw new Error(`Hazi Hinam cart update failed: ${redact(data?.ErrorResponse?.ErrorDescription ?? "unknown error", auth.authCookie)}`);
 }
 
-export async function addToHaziHinamCart(items) {
+export async function addToHaziHinamCart(items, onAdded) {
   const inCart = new Map((await getHaziHinamCart()).items.map((it) => [it.id, it.quantity]));
   for (const it of items) {
     await setCartQuantity({ ...it, quantity: it.quantity + (inCart.get(String(it.id)) ?? 0) });
+    onAdded?.();
   }
   return getHaziHinamCart();
 }

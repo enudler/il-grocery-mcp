@@ -63,12 +63,58 @@ const parsePositiveIntId = (raw, label) => {
   return n;
 };
 
+const hasProductId = ({ productId }) => productId !== undefined && productId !== null && String(productId).trim() !== "";
+
+// Runs before any request, so one bad ID cannot leave a cart cleared or half filled.
+function checkProductIds(chain, items) {
+  const label = { rami_levy: "Rami Levy", hazi_hinam: "Hazi Hinam" }[chain] ?? chain;
+  for (const req of items.filter(hasProductId)) {
+    if (chain !== "shufersal") parsePositiveIntId(req.productId, label);
+    else if (!/^P_\w+$/.test(String(req.productId))) throw new Error(`Invalid Shufersal product code: "${req.productId}"`);
+  }
+}
+
 const getCartForChain = (chain, store) => {
   if (chain === "shufersal") return sh.getShufersalCart();
   if (chain === "rami_levy") return rl.getRamiLevyCart(store);
   if (chain === "hazi_hinam") return hh.getHaziHinamCart();
   return sp.getSelfpointCart(chain);
 };
+
+const keptNote = (mode, added) => (mode === "replace" && !added.length ? { note: "Nothing could be added, so your old cart was kept." } : {});
+
+/**
+ * Send the cart changes, after every lookup. Nothing is retried: a failure is answered with what was
+ * cleared, added, left unconfirmed and not tried. `batch` means one request carries all the items.
+ */
+async function writeCart({ chain, mode, planned, notFound, outOfStock, checkoutUrl, clear, add, batch = false }) {
+  let cleared = false;
+  let done = 0;
+  try {
+    if (mode === "replace") {
+      cleared = "unknown";
+      await clear();
+      cleared = true;
+    }
+    return await add(() => done++);
+  } catch (e) {
+    // After a failed clear nothing was added; otherwise the request in flight covered one item, or all of them.
+    const tried = cleared === "unknown" ? 0 : batch ? planned.length : done + 1;
+    const report = {
+      error: `Filling the cart did not finish: ${e?.message ?? e}. Nothing was retried. Check the cart with grocery_get_cart before trying again; merging the same list again can add items twice.`,
+      chain,
+      mode,
+      cleared,
+      added: planned.slice(0, done),
+      failed: planned.slice(done, tried),
+      notTried: planned.slice(Math.max(done, tried)),
+      notFound,
+      outOfStock,
+      checkoutUrl,
+    };
+    throw new Error(JSON.stringify(report, null, 2));
+  }
+}
 
 async function liveStockVerifier(cand) {
   const query = cand.barcode && /^\d{7,14}$/.test(String(cand.barcode)) ? String(cand.barcode) : String(cand.name || "");
@@ -755,11 +801,11 @@ export function createServer() {
 
   server.tool(
     "grocery_fill_cart",
-    "Fill a live online cart at Rami Levy, Shufersal Online, Hazi Hinam, Tiv Taam, or Freshmarket from a shopping list and return the direct checkout URL so the user can pick a delivery slot and pay. Defaults to mode='merge' (adds into existing cart); pass mode='replace' to clear the cart first. Always confirm the item list with the user first." + WRITES_OFF_NOTE,
+    "Fill a live online cart at Rami Levy, Shufersal Online, Hazi Hinam, Tiv Taam, or Freshmarket from a shopping list and return the direct checkout URL so the user can pick a delivery slot and pay. Defaults to mode='merge' (adds into existing cart); pass mode='replace' to replace the cart: all items are looked up first, then the cart is cleared and the found ones are added; if none are found the old cart stays. Always confirm the item list with the user first." + WRITES_OFF_NOTE,
     {
       chain: z.enum(["rami_levy", "shufersal", "hazi_hinam", "tiv_taam", "freshmarket"]).describe("Target online store to fill cart at"),
       store: z.string().optional().describe("Optional Rami Levy store ID override (defaults to your account's assigned store, RAMI_LEVY_STORE_ID, or '331')"),
-      mode: z.enum(["merge", "replace"]).default("merge").describe("'merge' (default) adds items into your existing cart; 'replace' clears the existing cart before adding"),
+      mode: z.enum(["merge", "replace"]).default("merge").describe("'merge' (default) adds items into your existing cart; 'replace' looks up all items, then clears the existing cart and adds the found ones (the old cart stays if none are found)"),
       items: z.array(
         z.object({
           query: z.string().min(1).describe("Product name, barcode, or store product ID"),
@@ -771,17 +817,18 @@ export function createServer() {
     },
     wrap(async ({ chain, store, mode, items }) => {
       requireWrites();
+      checkProductIds(chain, items);
       const db = getDb();
       const added = [];
       const notFound = [];
       const outOfStock = [];
       if (chain === "rami_levy") {
-        if (mode === "replace") await rl.clearRamiLevyCart();
-        const currentCart = await rl.getRamiLevyCart(store);
-        const effStore = currentCart.storeId;
+        // Not getRamiLevyCart: it re-sends the saved cart, and nothing may be sent to the cart before the lookups.
+        const customer = await rl.loadRamiLevyCustomer();
+        const effStore = rl.resolveRamiLevyStore({ paramStore: store, customer }).storeId;
         const toAdd = [];
         for (const req of items) {
-          if (req.productId !== undefined && req.productId !== null && String(req.productId).trim() !== "") {
+          if (hasProductId(req)) {
             const pid = parsePositiveIntId(req.productId, "Rami Levy");
             toAdd.push({ id: pid, name: req.name || req.query, quantity: req.quantity });
             added.push({ query: req.query, matched: req.name || `#${pid}`, id: pid, quantity: req.quantity, directProductId: true });
@@ -819,7 +866,13 @@ export function createServer() {
             added.push({ query: req.query, matched: match.name, id: match.id, quantity: req.quantity, price: match.price, inStock: match.inStock, stockSource: match.stockSource });
           }
         }
-        const cart = toAdd.length ? await rl.addToRamiLevyCart(store, toAdd) : currentCart;
+        const cart = added.length
+          ? await writeCart({
+              chain, mode, planned: added, notFound, outOfStock, checkoutUrl: rl.RAMI_LEVY_CHECKOUT_URL, batch: true,
+              clear: () => rl.clearRamiLevyCart(),
+              add: () => rl.addToRamiLevyCart(store, toAdd),
+            })
+          : await rl.getRamiLevyCart(store);
         const combinedOos = [...outOfStock, ...(cart.outOfStock ?? [])];
         return {
           chain,
@@ -832,14 +885,14 @@ export function createServer() {
           partialQty: cart.partialQty ?? [],
           cart,
           checkoutUrl: rl.RAMI_LEVY_CHECKOUT_URL,
+          ...keptNote(mode, added),
         };
       }
 
       if (chain === "hazi_hinam") {
-        if (mode === "replace") await hh.clearHaziHinamCart();
         const toAdd = [];
         for (const req of items) {
-          if (req.productId !== undefined && req.productId !== null && String(req.productId).trim() !== "") {
+          if (hasProductId(req)) {
             toAdd.push({ id: req.productId, quantity: req.quantity });
             added.push({ query: req.query, matched: req.name || String(req.productId), id: req.productId, quantity: req.quantity, directProductId: true });
             continue;
@@ -862,15 +915,20 @@ export function createServer() {
             added.push({ query: req.query, matched: match.name, id: match.id, quantity: req.quantity, price: match.price, inStock: match.inStock, stockSource: match.stockSource });
           }
         }
-        const cart = toAdd.length ? await hh.addToHaziHinamCart(toAdd) : await hh.getHaziHinamCart();
-        return { chain, mode, added, notFound, outOfStock, partialQty: [], cart, checkoutUrl: hh.HAZI_HINAM_CHECKOUT_URL };
+        const cart = added.length
+          ? await writeCart({
+              chain, mode, planned: added, notFound, outOfStock, checkoutUrl: hh.HAZI_HINAM_CHECKOUT_URL,
+              clear: () => hh.clearHaziHinamCart(),
+              add: (onAdded) => hh.addToHaziHinamCart(toAdd, onAdded),
+            })
+          : await hh.getHaziHinamCart();
+        return { chain, mode, added, notFound, outOfStock, partialQty: [], cart, checkoutUrl: hh.HAZI_HINAM_CHECKOUT_URL, ...keptNote(mode, added) };
       }
 
       if (chain === "tiv_taam" || chain === "freshmarket") {
-        if (mode === "replace") await sp.clearSelfpointCart(chain);
         const toAdd = [];
         for (const req of items) {
-          if (req.productId !== undefined && req.productId !== null && String(req.productId).trim() !== "") {
+          if (hasProductId(req)) {
             const pid = parsePositiveIntId(req.productId, chain);
             toAdd.push({ id: pid, quantity: req.quantity });
             added.push({ query: req.query, matched: req.name || `#${pid}`, id: pid, quantity: req.quantity, directProductId: true });
@@ -912,14 +970,19 @@ export function createServer() {
             added.push({ query: req.query, matched: match.name, id: match.id, quantity: req.quantity, price: match.price, inStock: match.inStock, stockSource: match.stockSource });
           }
         }
-        const cart = toAdd.length ? await sp.addToSelfpointCart(chain, toAdd) : await sp.getSelfpointCart(chain);
-        return { chain, mode, added, notFound, outOfStock, partialQty: [], cart, checkoutUrl: sp.SELFPOINT_CHAINS[chain].checkoutUrl };
+        const { checkoutUrl } = sp.SELFPOINT_CHAINS[chain];
+        const cart = added.length
+          ? await writeCart({
+              chain, mode, planned: added, notFound, outOfStock, checkoutUrl, batch: true,
+              clear: () => sp.clearSelfpointCart(chain),
+              add: () => sp.addToSelfpointCart(chain, toAdd),
+            })
+          : await sp.getSelfpointCart(chain);
+        return { chain, mode, added, notFound, outOfStock, partialQty: [], cart, checkoutUrl, ...keptNote(mode, added) };
       }
 
-      if (mode === "replace") await sh.clearShufersalCart();
       for (const req of items) {
-        if (req.productId !== undefined && req.productId !== null && String(req.productId).trim() !== "") {
-          await sh.addToShufersalCart(String(req.productId), req.quantity);
+        if (hasProductId(req)) {
           added.push({ query: req.query, matched: req.name || String(req.productId), code: String(req.productId), quantity: req.quantity, directProductId: true });
           continue;
         }
@@ -937,12 +1000,24 @@ export function createServer() {
           const { alternatives } = await findSameStoreAlternatives(db, chain, { ...req, name: match.name });
           outOfStock.push({ query: req.query, code: match.code, name: match.name, reason: "out_of_stock", inStock: false, stockSource: "live_api", alternatives });
         } else {
-          await sh.addToShufersalCart(match.code, req.quantity);
           added.push({ query: req.query, matched: match.name, code: match.code, quantity: req.quantity, price: match.price, inStock: match.inStock, stockSource: match.stockSource });
         }
       }
-      const cart = await sh.getShufersalCart().catch(() => null);
-      return { chain, mode, added, notFound, outOfStock, partialQty: [], ...(cart ? { cart } : {}), checkoutUrl: sh.SHUFERSAL_CHECKOUT_URL };
+      const readCart = () => sh.getShufersalCart().catch(() => null);
+      const cart = added.length
+        ? await writeCart({
+            chain, mode, planned: added, notFound, outOfStock, checkoutUrl: sh.SHUFERSAL_CHECKOUT_URL,
+            clear: () => sh.clearShufersalCart(),
+            add: async (onAdded) => {
+              for (const entry of added) {
+                await sh.addToShufersalCart(entry.code, entry.quantity);
+                onAdded();
+              }
+              return readCart();
+            },
+          })
+        : await readCart();
+      return { chain, mode, added, notFound, outOfStock, partialQty: [], ...(cart ? { cart } : {}), checkoutUrl: sh.SHUFERSAL_CHECKOUT_URL, ...keptNote(mode, added) };
     }),
   );
 
