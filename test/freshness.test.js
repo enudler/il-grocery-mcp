@@ -244,3 +244,25 @@ test("the plan dates a chain that appears only as bestExact, outside the first s
   assert.ok(Date.now() - Date.parse(r.pricesSyncedAt.hazi_hinam) > 3 * DAY);
   assert.equal(r.stalePricesWarning, "Prices older than 48 hours: hazi_hinam (3 days). They may have changed.");
 });
+
+test("the plan dates a cheaper chain that only the note names, outside the first six", async (t) => {
+  setup(t);
+  for (const chain of ["shufersal", "tiv_taam", "rami_levy", "carrefour", "keshet", "hazi_hinam"]) {
+    seed(chain, [400, 400, 400]);
+  }
+  seed("victory", [6, 8, 10]); // the cheapest, but below its minimum order, so it is ranked last
+  age("victory", 300 * DAY + HOUR);
+  const r = await call("grocery_plan_shop", { items: BASKET, allowInStoreFallback: true });
+  assert.match(r.cheapestChainNote, /victory was cheaper, but its basket of ₪24 is below/);
+  const elsewhere = [
+    r.recommended,
+    r.savingsSummary.bestExactSingle,
+    r.savingsSummary.bestWithSwaps,
+    r.savingsSummary.fastestExpress,
+    ...r.topDeliveryChains,
+  ].map((c) => c?.chain);
+  assert.equal(elsewhere.includes("victory"), false);
+  assert.equal(r.splitBasketTip, undefined);
+  assert.ok(Date.now() - Date.parse(r.pricesSyncedAt.victory) > 300 * DAY);
+  assert.equal(r.stalePricesWarning, "Prices older than 48 hours: victory (300 days). They may have changed.");
+});

@@ -641,7 +641,9 @@ export function createServer() {
       const shownChains = [recommended, bestExact, bestSmart, fastestExpress, ...smart.chains.slice(0, 6)]
         .filter(Boolean)
         .map((c) => c.chain)
-        .concat(smart.splitBasketTip?.chains ?? []);
+        .concat(smart.splitBasketTip?.chains ?? [])
+        // The note can name a chain that is ranked too low to be among the ones above.
+        .concat(smart.chains.map((c) => c.chain).filter((id) => smart.cheapestChainNote?.includes(id)));
 
       return {
         ...priceFreshness(db, shownChains, { status }),
