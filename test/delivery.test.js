@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CHAIN_PROFILES, estimateDeliveryFee, quoteDelivery } from "../src/db.js";
+import { CHAIN_PROFILES, compareBasket, estimateDeliveryFee, initDb, quoteDelivery, rankChains, upsertChainPrices } from "../src/db.js";
 
 function setMinOrder(t, chain, minOrder) {
   const original = CHAIN_PROFILES[chain];
@@ -70,4 +70,96 @@ test("a live cart fee comes first, including 0; a missing one falls back to the 
   for (const liveFee of [null, undefined]) {
     assert.equal(quoteDelivery("victory", 100, { liveFee }).estimatedDeliveryFee, 35.9);
   }
+});
+
+const PRODUCTS = [
+  ["7290000000017", "קפה שחור טחון"],
+  ["7290000000024", "שמן זית כתית"],
+  ["7290000000031", "אורז בסמטי"],
+];
+
+/** `prices` maps a chain to one price per product; null means the chain does not carry it. */
+function dbWith(prices) {
+  const db = initDb(":memory:");
+  for (const [chain, list] of Object.entries(prices)) {
+    upsertChainPrices(db, {
+      chain,
+      storeId: "1",
+      channel: "online",
+      fileName: "test.xml",
+      items: PRODUCTS.flatMap(([barcode, name], i) => (list[i] ? [{ barcode, name, price: list[i] }] : [])),
+    });
+  }
+  return db;
+}
+const basket = (n) => PRODUCTS.slice(0, n).map(([query]) => ({ query, quantity: 1 }));
+
+test("a cheaper chain below its minimum loses to an eligible one, and the note names it", (t) => {
+  setMinOrder(t, "hazi_hinam", 100);
+  const res = compareBasket(dbWith({ hazi_hinam: [90], shufersal: [110] }), basket(1));
+  assert.equal(res.cheapestChain, "shufersal");
+  assert.deepEqual(res.chains.map((c) => c.chain), ["shufersal", "hazi_hinam"]);
+  assert.equal(res.chains[1].belowMinOrder, true);
+  assert.match(res.cheapestChainNote, /hazi_hinam was cheaper.*₪90 .*₪100 minimum/);
+  assert.equal(res.cheapestCommonChain, "shufersal");
+});
+
+test("when every chain is below its minimum there is still a winner, with a note", (t) => {
+  setMinOrder(t, "hazi_hinam", 100);
+  setMinOrder(t, "shufersal", 100);
+  const res = compareBasket(dbWith({ hazi_hinam: [50], shufersal: [60] }), basket(1));
+  assert.equal(res.cheapestChain, "hazi_hinam");
+  assert.match(res.cheapestChainNote, /hazi_hinam cannot be ordered as is/);
+  assert.match(res.cheapestChainNote, /hazi_hinam is unverified/);
+});
+
+test("coverage comes before the minimum, and the note says the winner cannot be ordered", (t) => {
+  setMinOrder(t, "hazi_hinam", 500);
+  const res = compareBasket(dbWith({ hazi_hinam: [20, 20], keshet: [20, 20], shufersal: [20] }), basket(2));
+  assert.equal(res.chains[2].chain, "shufersal");
+  assert.equal(res.cheapestChain, "keshet");
+  setMinOrder(t, "keshet", 500);
+  const all = compareBasket(dbWith({ hazi_hinam: [20, 20], keshet: [20, 20], shufersal: [20] }), basket(2));
+  assert.equal(all.chains[2].chain, "shufersal");
+  assert.equal(all.cheapestChain, "hazi_hinam");
+  assert.match(all.cheapestChainNote, /hazi_hinam cannot be ordered as is/);
+});
+
+test("split basket is not suggested when a part is below its chain's minimum", (t) => {
+  const db = dbWith({ hazi_hinam: [20, 200, 200], shufersal: [200, 20, 20] });
+  const tip = compareBasket(db, basket(3)).splitBasketTip;
+  assert.deepEqual(tip.chains.sort(), ["hazi_hinam", "shufersal"]);
+  assert.equal(tip.deliveryFees.shufersal.estimatedDeliveryFee, 35.9);
+  setMinOrder(t, "hazi_hinam", 100);
+  assert.equal(compareBasket(db, basket(3)).splitBasketTip, undefined);
+});
+
+test("a live cart fee beats the tiers, and a small cart is still flagged", () => {
+  const res = compareBasket(dbWith({ victory: [40] }), basket(1), {
+    sourceCart: { chain: "victory", subtotal: 40, deliveryFee: 12 },
+  });
+  const [entry] = res.chains;
+  assert.equal(entry.estimatedDeliveryFee, 12);
+  assert.equal(entry.deliveryFeeBasis, "cart");
+  assert.equal(entry.landedTotal, 52);
+  assert.equal(entry.belowMinOrder, true);
+  assert.match(res.cheapestChainNote, /victory cannot be ordered as is/);
+});
+
+test("an empty basket does not throw", () => {
+  assert.doesNotThrow(() => compareBasket(dbWith({ victory: [40] }), []));
+  assert.equal(rankChains([], [], 0).cheapestChain, null);
+});
+
+test("rankChains on live-style entries, as the Rami Levy merge builds them", (t) => {
+  setMinOrder(t, "rami_levy", 100);
+  const entry = (chain, total) => {
+    const quote = quoteDelivery(chain, total);
+    return { chain, total, matched: 1, ...quote, landedTotal: total + quote.estimatedDeliveryFee };
+  };
+  const rows = [{ perChain: { rami_levy: { lineTotal: 80 }, shufersal: { lineTotal: 110 } } }];
+  const res = rankChains([entry("rami_levy", 80), entry("shufersal", 110)], rows, 1);
+  assert.deepEqual(res.chains.map((c) => c.chain), ["shufersal", "rami_levy"]);
+  assert.equal(res.cheapestChain, "shufersal");
+  assert.match(res.cheapestChainNote, /rami_levy was cheaper/);
 });

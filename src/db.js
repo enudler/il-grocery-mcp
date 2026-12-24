@@ -1679,6 +1679,78 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
   return filtered.slice(0, limit);
 }
 
+const belowMinLast = (a, b) => Number(a.belowMinOrder === true) - Number(b.belowMinOrder === true);
+const byLanded = (a, b) => belowMinLast(a, b) || a.landedTotal - b.landedTotal || a.total - b.total;
+
+/**
+ * Rank chain entries and pick the cheapest. Coverage comes first; at equal coverage a basket below
+ * a known minimum order ranks after the others. Sorts `chains` and sets their commonItems* fields.
+ */
+export function rankChains(chains, itemRows, itemCount) {
+  const activeChains = chains.filter((c) => c.matched > 0).map((c) => c.chain);
+  // Common items across all active chains, excluding cross-chain sizeMismatch outliers
+  const commonRows = activeChains.length
+    ? itemRows.filter((row) => activeChains.every((c) => row.perChain[c] !== null && !row.perChain[c].sizeMismatch))
+    : [];
+  const commonItemsCount = commonRows.length;
+  for (const c of chains) {
+    c.commonItemsCount = c.matched > 0 ? commonItemsCount : 0;
+    c.commonItemsTotal =
+      commonItemsCount > 0 && c.matched > 0 ? round2(commonRows.reduce((sum, row) => sum + row.perChain[c.chain].lineTotal, 0)) : null;
+    c.commonItemsLandedTotal =
+      c.commonItemsTotal !== null ? round2(c.commonItemsTotal + estimateDeliveryFee(c.chain, c.commonItemsTotal)) : null;
+  }
+  chains.sort((a, b) => b.matched - a.matched || byLanded(a, b));
+
+  const cheapestCommonChain =
+    chains
+      .filter((c) => c.commonItemsLandedTotal !== null)
+      .sort((a, b) => belowMinLast(a, b) || a.commonItemsLandedTotal - b.commonItemsLandedTotal || a.commonItemsTotal - b.commonItemsTotal)[0]?.chain ?? null;
+
+  const bestCoverageChain = chains[0]?.chain ?? null;
+  const maxMatched = chains[0]?.matched ?? 0;
+  const fullCoverageChains = chains.filter((c) => itemCount > 0 && c.matched === itemCount);
+  const topCoverageChains = chains.filter((c) => maxMatched > 0 && c.matched === maxMatched);
+  let cheapestChain = bestCoverageChain;
+  let pickedBy = "landedTotal";
+  const notes = [];
+  if (fullCoverageChains.length >= 2) {
+    cheapestChain = [...fullCoverageChains].sort(byLanded)[0].chain;
+  } else if (topCoverageChains.length >= 2) {
+    cheapestChain = [...topCoverageChains].sort(byLanded)[0].chain;
+  } else if (cheapestCommonChain) {
+    cheapestChain = cheapestCommonChain;
+    pickedBy = "commonItemsLandedTotal";
+    if (cheapestCommonChain !== bestCoverageChain) {
+      notes.push(`No two chains share full basket coverage; ranked by lowest commonItemsLandedTotal across ${commonItemsCount} common items (bestCoverageChain: ${bestCoverageChain}).`);
+    }
+  }
+
+  const winner = chains.find((c) => c.chain === cheapestChain);
+  if (winner) {
+    for (const c of chains) {
+      if (c !== winner && c.belowMinOrder === true && c.matched >= winner.matched && c[pickedBy] < winner[pickedBy]) {
+        notes.push(`${c.chain} was cheaper, but its basket of ₪${c.total} is below its ₪${c.minOrder} minimum order.`);
+      }
+    }
+    if (winner.belowMinOrder === true) {
+      notes.push(`${winner.chain} cannot be ordered as is: its basket of ₪${winner.total} is below its ₪${winner.minOrder} minimum order.`);
+    }
+    if (winner.deliveryFeeBasis === "unverified") {
+      notes.push(`The delivery fee for ${winner.chain} is unverified.`);
+    }
+  }
+
+  return {
+    chains,
+    commonItemsCount,
+    bestCoverageChain,
+    cheapestCommonChain,
+    cheapestChain,
+    cheapestChainNote: notes.length ? notes.join(" ") : null,
+  };
+}
+
 /**
  * Compare a basket across all synced chains.
  * mode: "exact" (match identical barcode when possible) | "cheapest_alternative" (pick cheapest size-comparable item per chain)
@@ -2231,16 +2303,9 @@ export function compareBasket(
     }
   }
 
-  // Compute common-items intersection across all active chains (matched > 0, excluding cross-chain sizeMismatch outliers)
-  const activeChains = chains.filter((c) => totals[c].matched > 0);
-  const commonRows = activeChains.length
-    ? breakdown.filter((row) => activeChains.every((c) => row.perChain[c] !== null && !row.perChain[c].sizeMismatch))
-    : [];
-  const commonItemsCount = commonRows.length;
-
-  const rankedChains = chains
+  const chainEntries = chains
     .map((c) => {
-      const profile = CHAIN_PROFILES[c] ?? { name: c, onlineDelivery: true, typicalDeliveryFee: 29.9, speedTier: "same_or_next_day", typicalSpeed: "Same/next day" };
+      const profile = chainProfile(c);
       const meta = metaByChain[c] ?? {};
       const isSource = sourceCart && sourceCart.chain === c && typeof sourceCart.subtotal === "number";
       const isSourceInStoreOnlyOnline = Boolean(
@@ -2257,16 +2322,8 @@ export function compareBasket(
         }, 0) * 100,
       ) / 100;
       const effectiveTotal = useLiveTotals ? sourceCart.subtotal : totals[c].total;
-      const estimatedDeliveryFee = isSource && typeof sourceCart.deliveryFee === "number" ? sourceCart.deliveryFee : estimateDeliveryFee(c, effectiveTotal);
-      const landedTotal = Math.round((effectiveTotal + estimatedDeliveryFee) * 100) / 100;
-      const commonItemsTotal =
-        commonItemsCount > 0 && totals[c].matched > 0
-          ? Math.round(commonRows.reduce((sum, row) => sum + row.perChain[c].lineTotal, 0) * 100) / 100
-          : null;
-      const commonItemsLandedTotal =
-        commonItemsTotal !== null
-          ? Math.round((commonItemsTotal + estimateDeliveryFee(c, commonItemsTotal)) * 100) / 100
-          : null;
+      const quote = quoteDelivery(c, effectiveTotal, { liveFee: isSource ? sourceCart.deliveryFee : undefined });
+      const landedTotal = round2(effectiveTotal + quote.estimatedDeliveryFee);
       const priceSource = useLiveTotals ? "live_api" : meta.priceSource || "in_store_fallback";
       return {
         chain: c,
@@ -2281,41 +2338,25 @@ export function compareBasket(
         total: effectiveTotal,
         ...(useLiveTotals ? { promoSavings: round2(Math.max(0, totals[c].regularTotal - effectiveTotal)) } : {}),
         ...(isSource ? { sourceLiveTotal: sourceCart.subtotal, feedTotal } : {}),
-        commonItemsCount: totals[c].matched > 0 ? commonItemsCount : 0,
-        commonItemsTotal,
-        commonItemsLandedTotal,
+        commonItemsCount: 0,
+        commonItemsTotal: null,
+        commonItemsLandedTotal: null,
         onlineDelivery: profile.onlineDelivery,
         speedTier: profile.speedTier,
         typicalSpeed: profile.typicalSpeed,
-        estimatedDeliveryFee,
+        ...quote,
         landedTotal,
       };
-    })
-    .sort((a, b) => b.matched - a.matched || a.landedTotal - b.landedTotal || a.total - b.total);
+    });
 
-  const cheapestCommonChain =
-    commonItemsCount > 0
-      ? [...rankedChains]
-          .filter((c) => c.commonItemsLandedTotal !== null)
-          .sort((a, b) => a.commonItemsLandedTotal - b.commonItemsLandedTotal || a.commonItemsTotal - b.commonItemsTotal)[0]?.chain ?? null
-      : null;
-
-  const bestCoverageChain = rankedChains[0]?.chain ?? null;
-  const maxMatched = rankedChains[0]?.matched ?? 0;
-  const fullCoverageChains = rankedChains.filter((c) => items.length > 0 && c.matched === items.length);
-  const topCoverageChains = rankedChains.filter((c) => maxMatched > 0 && c.matched === maxMatched);
-  let cheapestChain = bestCoverageChain;
-  let cheapestChainNote = null;
-  if (fullCoverageChains.length >= 2) {
-    cheapestChain = [...fullCoverageChains].sort((a, b) => a.landedTotal - b.landedTotal || a.total - b.total)[0].chain;
-  } else if (topCoverageChains.length >= 2) {
-    cheapestChain = [...topCoverageChains].sort((a, b) => a.landedTotal - b.landedTotal || a.total - b.total)[0].chain;
-  } else if (cheapestCommonChain) {
-    cheapestChain = cheapestCommonChain;
-    if (cheapestCommonChain !== bestCoverageChain) {
-      cheapestChainNote = `No two chains share full basket coverage; ranked by lowest commonItemsLandedTotal across ${commonItemsCount} common items (bestCoverageChain: ${bestCoverageChain}).`;
-    }
-  }
+  const {
+    chains: rankedChains,
+    commonItemsCount,
+    bestCoverageChain,
+    cheapestCommonChain,
+    cheapestChain,
+    cheapestChainNote,
+  } = rankChains(chainEntries, breakdown, items.length);
 
   // Split-basket analysis: only consider online delivery chains & size/category-compatible pairs
   let splitBasketTip = null;
@@ -2361,7 +2402,10 @@ export function compareBasket(
         }
         if (incompatible) continue;
         if (matched >= bestSingle.matched && pick1.length > 0 && pick2.length > 0) {
-          const splitLanded = Math.round((sum1 + sum2 + estimateDeliveryFee(c1, sum1) + estimateDeliveryFee(c2, sum2)) * 100) / 100;
+          const quote1 = quoteDelivery(c1, round2(sum1));
+          const quote2 = quoteDelivery(c2, round2(sum2));
+          if (quote1.belowMinOrder || quote2.belowMinOrder) continue;
+          const splitLanded = round2(sum1 + sum2 + quote1.estimatedDeliveryFee + quote2.estimatedDeliveryFee);
           const netSavings = Math.round((bestSingle.landedTotal - splitLanded) * 100) / 100;
           if (netSavings >= 25 && (!splitBasketTip || netSavings > splitBasketTip.netSavings)) {
             splitBasketTip = {
@@ -2371,6 +2415,7 @@ export function compareBasket(
               bestSingleLandedTotal: bestSingle.landedTotal,
               netSavings,
               allocation: { [c1]: pick1, [c2]: pick2 },
+              deliveryFees: { [c1]: quote1, [c2]: quote2 },
             };
           }
         }
