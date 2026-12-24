@@ -186,12 +186,15 @@ export function getPriceHistoryVerdict(db, { chain, barcode, now = new Date() })
     .prepare("SELECT store_id AS storeId, synced_at AS syncedAt, history_ready AS ready FROM sync_meta WHERE chain = ?")
     .get(chain);
   // Only the current store's rows: another branch's price is not comparable.
-  const rows = db
+  // The whole retained history: a long promo started before the 90 days judged below.
+  const stored = db
     .prepare(
       `SELECT day, regular_price AS regular, promo_price AS promo, promo_min_qty AS minQty FROM price_history
        WHERE chain = ? AND barcode = ? AND store_id = ? AND day BETWEEN ? AND ? ORDER BY day`,
     )
-    .all(chain, barcode, meta?.storeId ?? "", addDays(today, 1 - LOOKBACK), today);
+    .all(chain, barcode, meta?.storeId ?? "", addDays(today, -RETENTION_DAYS), today);
+  const from90 = addDays(today, 1 - LOOKBACK);
+  const rows = stored.filter((r) => r.day >= from90);
   const daysRecorded = rows.length;
   if (daysRecorded < MIN_DAYS) {
     return {
@@ -215,11 +218,11 @@ export function getPriceHistoryVerdict(db, { chain, barcode, now = new Date() })
   let promoRise = {};
   const remarks = [];
   if (last.promo !== null) {
-    const startIndex = rows.findLastIndex((r) => r.promo === null) + 1;
-    const start = rows[startIndex].day;
-    const atStart = rows[startIndex].regular;
+    const startIndex = stored.findLastIndex((r) => r.promo === null) + 1;
+    const start = stored[startIndex].day;
+    const atStart = stored[startIndex].regular;
     const from = addDays(start, -RAISE_WINDOW);
-    const before = rows.filter((r) => r.day >= from && r.day < start);
+    const before = stored.filter((r) => r.day >= from && r.day < start);
     const regularBefore = before.length ? Math.min(...before.map((r) => r.regular)) : null;
     const raisedBefore = regularBefore === null ? null : atStart > regularBefore + 0.005;
     const raisedDuring = last.regular > atStart + 0.005;
