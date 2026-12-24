@@ -232,7 +232,8 @@ export function pickBestSelfpointMatch(query, items = [], { isBarcode = false } 
   return candidates.find((x) => x.inStock === true) ?? candidates.find((x) => x.inStock !== false) ?? candidates[0];
 }
 
-export async function searchSelfpointCatalog(chain, query, { branchId, limit = 15 } = {}) {
+// `strict` (grocery_fill_cart): a 2xx reply that is not JSON throws instead of reading as no results.
+export async function searchSelfpointCatalog(chain, query, { branchId, limit = 15, strict = false } = {}) {
   const cfg = cfgFor(chain);
   const sessBranch = getUserSession()?.[chain]?.branchId;
   const bid = branchId ?? sessBranch ?? cfg.defaultBranch;
@@ -242,6 +243,7 @@ export async function searchSelfpointCatalog(chain, query, { branchId, limit = 1
     `/v2/retailers/${cfg.retailerId}/branches/${bid}/products?from=0&size=${encodeURIComponent(fetchSize)}&query=${encodeURIComponent(query)}`,
     { requireAuth: false },
   );
+  if (strict && (json === null || typeof json !== "object")) throw new Error(`${cfg.name} sent an unexpected reply.`);
   const raw = json?.products ?? json?.items ?? (Array.isArray(json) ? json : []);
   const parsed = raw
     .map(parseSelfpointProduct)

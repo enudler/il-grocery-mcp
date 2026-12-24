@@ -824,7 +824,7 @@ export function createServer() {
       const outOfStock = [];
       if (chain === "rami_levy") {
         // Not getRamiLevyCart: it re-sends the saved cart, and nothing may be sent to the cart before the lookups.
-        const customer = await rl.loadRamiLevyCustomer();
+        const customer = await rl.loadRamiLevyCustomer({ strict: true });
         const effStore = rl.resolveRamiLevyStore({ paramStore: store, customer }).storeId;
         const toAdd = [];
         for (const req of items) {
@@ -834,7 +834,7 @@ export function createServer() {
             added.push({ query: req.query, matched: req.name || `#${pid}`, id: pid, quantity: req.quantity, directProductId: true });
             continue;
           }
-          const res = await rl.searchRamiLevyCatalog(req.query, { store: effStore, limit: 5 });
+          const res = await rl.searchRamiLevyCatalog(req.query, { store: effStore, limit: 5, strict: true });
           const match = res.items.find((x) => x.inStock === true) ?? res.items.find((x) => x.inStock !== false) ?? res.items[0];
           if (!match) {
             if (/^\d{4,6}$/.test(req.query.trim())) {
@@ -897,7 +897,7 @@ export function createServer() {
             added.push({ query: req.query, matched: req.name || String(req.productId), id: req.productId, quantity: req.quantity, directProductId: true });
             continue;
           }
-          const res = await hh.searchHaziHinamOnline(req.query, { limit: 5 });
+          const res = await hh.searchHaziHinamOnline(req.query, { limit: 5, strict: true });
           const match = res.items.find((x) => x.inStock === true) ?? res.items.find((x) => x.inStock !== false) ?? res.items[0];
           if (!match?.id) {
             const { resolvedName, alternatives } = await findSameStoreAlternatives(db, chain, req);
@@ -938,7 +938,7 @@ export function createServer() {
           let match = null;
           if (isBc) {
             // 1. Try direct barcode query first
-            const bcRes = await sp.searchSelfpointCatalog(chain, req.query, { limit: 10 });
+            const bcRes = await sp.searchSelfpointCatalog(chain, req.query, { limit: 10, strict: true });
             match = sp.pickBestSelfpointMatch(req.query, bcRes.items, { isBarcode: true });
             // 2. Fallback: search by Hebrew name from SQLite, but still require exact barcode match
             if (!match) {
@@ -946,12 +946,12 @@ export function createServer() {
                 ?? db.prepare("SELECT name FROM prices WHERE barcode = ? LIMIT 1").get(req.query);
               const term = row?.name ? cleanQueryForTextSearch(row.name) || row.name : "";
               if (term) {
-                const nameRes = await sp.searchSelfpointCatalog(chain, term, { limit: 15 });
+                const nameRes = await sp.searchSelfpointCatalog(chain, term, { limit: 15, strict: true });
                 match = sp.pickBestSelfpointMatch(req.query, nameRes.items, { isBarcode: true });
               }
             }
           } else {
-            const res = await sp.searchSelfpointCatalog(chain, req.query, { limit: 10 });
+            const res = await sp.searchSelfpointCatalog(chain, req.query, { limit: 10, strict: true });
             match = sp.pickBestSelfpointMatch(req.query, res.items, { isBarcode: false });
           }
           if (!match?.id) {

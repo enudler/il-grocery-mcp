@@ -63,6 +63,8 @@ const ramiLevy = {
   route(method, url, body, fake) {
     if (url === "https://www-api.rami-levy.co.il/api/v2/site/clubs/customer/1") return ["auth", () => reply({ data: { cart: { items: fake.cart } } })];
     if (url === "https://www-api.rami-levy.co.il/api/v2/site/cart/delete") return ["clear", () => reply({})];
+    // The lookup by numeric product ID, tried when a 4-6 digit query finds nothing.
+    if (url === "https://www.rami-levy.co.il/api/items") return ["search", () => fake.found(`id:${body.ids}`, () => ({}), { data: [] })];
     if (url === "https://www.rami-levy.co.il/api/catalog") {
       const item = (stock) => ({ data: [{ id: idOf(body.q), barcode: `b${idOf(body.q)}`, name: body.q, available_in: [331], prop: { status: stock ? 2 : 0 } }] });
       return ["search", () => fake.found(body.q, item, { data: [] })];
@@ -108,10 +110,11 @@ const timeout = () => {
 };
 
 /**
- * Fill a cart against a fake site. `search` maps a name to "503", "timeout", "missing" or "oos"; `clear` takes "503";
- * `add` is { at: n, how } to fail the n-th add request; `readFailsAfter` fails cart reads once n adds were sent.
+ * Fill a cart against a fake site. `search` maps a lookup to "503", "timeout", "html", "not-ok", "missing" or "oos";
+ * `auth` takes "html"; `clear` takes "503"; `add` is { at: n, how } to fail the n-th add request; `readFailsAfter`
+ * fails cart reads once n adds were sent.
  */
-async function fill(t, chain, { mode = "replace", items = NAMES.slice(0, 2), search = {}, clear, add, readFailsAfter } = {}) {
+async function fill(t, chain, { mode = "replace", items = NAMES.slice(0, 2), search = {}, auth, clear, add, readFailsAfter } = {}) {
   const site = CHAINS[chain];
   const log = [];
   const unexpected = [];
@@ -120,6 +123,8 @@ async function fill(t, chain, { mode = "replace", items = NAMES.slice(0, 2), sea
     found(q, item, nothing) {
       if (search[q] === "503") return reply("", 503);
       if (search[q] === "timeout") timeout();
+      if (search[q] === "html") return reply("<html>busy</html>");
+      if (search[q] === "not-ok") return reply({ IsOK: false, ErrorResponse: { ErrorDescription: "busy" } });
       // Fallback searches for alternatives use other words or the same name; both get the same answer.
       if (!NAMES.includes(q) || search[q] === "missing") return reply(nothing);
       return reply(item(search[q] !== "oos"));
@@ -138,6 +143,7 @@ async function fill(t, chain, { mode = "replace", items = NAMES.slice(0, 2), sea
     }
     const [kind, answer] = route;
     log.push({ kind, body });
+    if (kind === "auth" && auth === "html") return reply("<html>busy</html>");
     if (kind === "clear") {
       if (clear) return reply("", 503);
       fake.cart = {};
@@ -180,7 +186,7 @@ const names = (entries) => entries.map((e) => e.query);
 for (const [chain, site] of Object.entries(CHAINS)) {
   test(`${chain}: a failed search changes nothing`, async (t) => {
     for (const mode of ["replace", "merge"]) {
-      for (const how of ["503", "timeout"]) {
+      for (const how of ["503", "timeout", "html"]) {
         const r = await fill(t, chain, { mode, search: { two: how } });
         assert.equal(r.isError, true, r.text);
         assert.deepEqual(r.writes, [], `${mode} ${how}`);
@@ -262,6 +268,25 @@ for (const chain of ["shufersal", "hazi_hinam"]) {
     assert.deepEqual(r.writes, ["clear", "add", "add"]);
     const report = r.json();
     assert.deepEqual([names(report.added), names(report.failed), names(report.notTried)], [["one"], ["two"], ["three"]]);
+  });
+}
+
+// Each of these once read as "not found", so a replace cleared the cart and added the rest.
+const FAILED_LOOKUPS = [
+  ["hazi_hinam", "a search answering IsOK: false", { search: { two: "not-ok" } }, /search failed: busy/],
+  // "two טרי" finds nothing, so the search is retried with the core noun "two".
+  ["rami_levy", "a failed core-noun retry", { items: ["one", "two טרי"], search: { two: "503" } }, /HTTP 503/],
+  ["rami_levy", "a core-noun retry answering HTML", { items: ["one", "two טרי"], search: { two: "html" } }, /unexpected reply/],
+  ["rami_levy", "a failed lookup by product ID", { items: ["one", "4444"], search: { "id:4444": "503" } }, /HTTP 503/],
+  ["rami_levy", "a customer lookup answering HTML", { auth: "html" }, /unexpected reply/],
+];
+
+for (const [chain, what, options, error] of FAILED_LOOKUPS) {
+  test(`${chain}: ${what} changes nothing`, async (t) => {
+    const r = await fill(t, chain, options);
+    assert.equal(r.isError, true, r.text);
+    assert.match(r.text, error);
+    assert.deepEqual(r.writes, []);
   });
 }
 

@@ -172,8 +172,9 @@ function mapItem(it) {
   };
 }
 
-export async function searchHaziHinamOnline(query, { limit = 15 } = {}) {
-  await requireSignedIn();
+// `strict` (grocery_fill_cart): a reply with IsOK: false throws instead of reading as no results.
+export async function searchHaziHinamOnline(query, { limit = 15, strict = false } = {}) {
+  const auth = await requireSignedIn();
   const data = await hhRequest("item/getItemsBySearch", {
     method: "POST",
     body: {
@@ -181,6 +182,9 @@ export async function searchHaziHinamOnline(query, { limit = 15 } = {}) {
       Object: { SearchPhrase: query, SearchPhrases: [], ItemGroupping: false },
     },
   });
+  if (strict && data.IsOK === false) {
+    throw new Error(`Hazi Hinam search failed: ${redact(data.ErrorResponse?.ErrorDescription ?? "unknown error", auth.authCookie)}`);
+  }
   const items = (data?.Results?.Items ?? []).slice(0, limit).map((it) => ({
     ...mapItem(it),
     inStock: it.IsInStock ?? "unknown",
