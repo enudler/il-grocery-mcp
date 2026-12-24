@@ -23,25 +23,49 @@ function getAuth() {
 // Password login needs a browser-solved reCAPTCHA, so the user pastes the site's HttpOnly H_Authentication cookie.
 // ponytail: no refresh; the cookie lasts ~6 months, re-paste when it expires.
 export async function verifyHaziHinamCookie(pasted) {
+  // Checked before fetch: its "invalid header value" error quotes the whole cookie.
+  if (/[^\x20-\x7e]/.test(pasted)) throw new Error("That is not a valid cookie value.");
   const auth = { authCookie: pasted.match(/H_Authentication=([^;\s]+)/)?.[1] ?? pasted };
   const info = await hhRequest("user/info", { auth });
   if (!info?.Results?.UserInfo) throw new Error("That Hazi Hinam cookie is not from a logged-in session. Log in on the site and copy H_Authentication again.");
   return auth;
 }
 
+// Server text can echo the request back, so the cookie is cut out of it before it reaches an error.
+function redact(text, cookie) {
+  let decoded = "";
+  let token = "";
+  try {
+    decoded = decodeURIComponent(cookie);
+    token = JSON.parse(decoded).access_token;
+  } catch {
+    // Not URL-encoded JSON (and JSON.parse errors quote their input, so they stop here).
+  }
+  return [cookie, decoded, token]
+    .filter((secret) => typeof secret === "string" && secret)
+    .reduce((out, secret) => out.replaceAll(secret, "[redacted]"), String(text));
+}
+
 async function hhRequest(path, { method = "GET", body, auth = getAuth() } = {}) {
-  const res = await fetch(`${API_BASE}/${path}`, {
-    method,
-    signal: AbortSignal.timeout(TIMEOUT_MS),
-    headers: {
-      "User-Agent": UA,
-      Accept: "application/json",
-      "Content-Type": "application/json; charset=utf-8",
-      Cookie: `H_Authentication=${auth.authCookie}`,
-    },
-    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-  });
-  const text = await res.text();
+  let res;
+  let text;
+  try {
+    res = await fetch(`${API_BASE}/${path}`, {
+      method,
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+      headers: {
+        "User-Agent": UA,
+        Accept: "application/json",
+        "Content-Type": "application/json; charset=utf-8",
+        Cookie: `H_Authentication=${auth.authCookie}`,
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    text = await res.text();
+  } catch (e) {
+    // The original error is dropped on purpose: it can quote the Cookie header.
+    throw new Error(e?.name === "TimeoutError" ? "Hazi Hinam did not answer in time." : "Could not reach Hazi Hinam.");
+  }
   let json = null;
   try {
     json = text ? JSON.parse(text) : null;
@@ -52,7 +76,12 @@ async function hhRequest(path, { method = "GET", body, auth = getAuth() } = {}) 
     throw authError("Your Hazi Hinam session expired.");
   }
   if (!res.ok) {
-    throw new Error(`Hazi Hinam API HTTP ${res.status}: ${json?.Message ?? json?.message ?? text.slice(0, 120)}`);
+    const detail = json?.Message ?? json?.message;
+    throw new Error(`Hazi Hinam API HTTP ${res.status}${detail ? `: ${redact(detail, auth.authCookie)}` : ""}`);
+  }
+  // An unreadable reply must not read as an empty cart or list. The DELETE reply body is unused.
+  if (method !== "DELETE" && (json === null || typeof json !== "object")) {
+    throw new Error("Hazi Hinam sent an unexpected reply.");
   }
   return json;
 }
@@ -136,11 +165,13 @@ export async function getHaziHinamCart() {
 
 // The site's endpoint sets an absolute quantity; 0 removes the item.
 async function setCartQuantity({ id, quantity, quantityType = 1 }) {
+  const auth = getAuth();
   const data = await hhRequest("item/addItemToCart", {
     method: "POST",
+    auth,
     body: { Object: { ItemId: Number(id), Quantity: quantity, Type: quantityType, IsCalculateCart: true } },
   });
-  if (!data?.IsOK) throw new Error(`Hazi Hinam cart update failed: ${data?.ErrorResponse?.ErrorDescription ?? "unknown error"}`);
+  if (!data?.IsOK) throw new Error(`Hazi Hinam cart update failed: ${redact(data?.ErrorResponse?.ErrorDescription ?? "unknown error", auth.authCookie)}`);
 }
 
 export async function addToHaziHinamCart(items) {
