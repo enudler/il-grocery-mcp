@@ -27,7 +27,7 @@ Unofficial. Not affiliated with any supermarket chain.
 | Wolt Market (`wolt_market`) | yes | yes, needs a venue | — | — | — |
 | Victory (`victory`) | — | yes | — | — | — |
 
-Carrefour, Keshet and AM:PM shops sit behind anti-bot protection, so they have feed prices only. Delivery fees and speeds in comparisons are typical values, not quotes.
+Carrefour, Keshet and AM:PM shops sit behind anti-bot protection, so they have feed prices only. Delivery fees in comparisons are dated estimates, not quotes, and some are marked unverified; most minimum orders are unknown; a live cart fee comes first. Delivery speeds are typical values.
 
 Example prompts:
 - "What's the cheapest online supermarket for: milk 3%, cottage 5%, 12 eggs, tomatoes?"
