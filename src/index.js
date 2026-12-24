@@ -27,6 +27,7 @@ import {
   isUniversalBarcode,
   normalizeUnit,
 } from "./db.js";
+import { priceFreshness } from "./freshness.js";
 import { ALL_CHAINS, syncAll } from "./feeds.js";
 import * as rl from "./ramilevy.js";
 import * as sh from "./shufersal.js";
@@ -511,7 +512,8 @@ export function createServer() {
     wrap(({ query, chain, limit, includeClubPromos, includeCoupons }) => {
       const db = getDb();
       if (!getSyncStatus(db).length) return "No price data synced yet. Call grocery_sync_prices first.";
-      return searchProducts(db, query, { chain, limit, includeClubPromos, includeCoupons });
+      const results = searchProducts(db, query, { chain, limit, includeClubPromos, includeCoupons });
+      return { ...priceFreshness(db, results.flatMap((r) => Object.keys(r.prices))), results };
     }),
   );
 
@@ -543,7 +545,22 @@ export function createServer() {
       if (includeLiveRamiLevy) {
         comp = await mergeLiveRamiLevyIntoComparison(db, items, comp, { store });
       }
-      return verifyStock ? applyVerifyStockToComparison(comp) : comp;
+      if (verifyStock) comp = await applyVerifyStockToComparison(comp);
+
+      let chains = comp.chains.map((c) => c.chain);
+      const live = [];
+      const synced = {};
+      if (includeLiveRamiLevy) {
+        if (comp.chains.some((c) => c.chain === "rami_levy" && c.matched > 0)) live.push("rami_levy");
+        else chains = chains.filter((c) => c !== "rami_levy");
+        // The split tip is not recomputed after the live merge, so it still rests on synced Rami Levy prices.
+        const tip = comp.splitBasketTip;
+        const tipUsesRamiLevy = tip && [...tip.chains, tip.bestSingleChain].includes("rami_levy");
+        if (tipUsesRamiLevy && getSyncStatus(db).some((s) => s.chain === "rami_levy")) {
+          synced["rami_levy (splitBasketTip)"] = "rami_levy";
+        }
+      }
+      return { ...priceFreshness(db, chains, { live, synced }), ...comp };
     }),
   );
 
@@ -626,7 +643,13 @@ export function createServer() {
       const sameMatchExactSmart = bestExact && bestSmart && bestExact.matched === bestSmart.matched;
       const sameMatchExpress = fastestExpress && bestSmart && fastestExpress.matched === bestSmart.matched;
 
+      const shownChains = [recommended, bestExact, bestSmart, fastestExpress, ...smart.chains.slice(0, 6)]
+        .filter(Boolean)
+        .map((c) => c.chain)
+        .concat(smart.splitBasketTip?.chains ?? []);
+
       return {
+        ...priceFreshness(db, shownChains),
         priority,
         itemCount: list.length,
         recommended: recommended
