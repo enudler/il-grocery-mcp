@@ -385,13 +385,21 @@ test("grocery_staples_deals carries a verdict per deal", async (t) => {
 
   const db = getDb();
   const COUPON = "7290000000017";
-  seedChain(db, "shufersal", [item(MILK, 10), item(COUPON, 20, "קפה טחון 200 גרם")], {
+  const BULK = "7290000000024";
+  seedChain(db, "shufersal", [item(MILK, 10), item(COUPON, 20, "קפה טחון 200 גרם"), item(BULK, 10, "אורז בסמטי 1 קג")], {
     at: new Date(),
-    promos: [promo(MILK, { discountedPrice: 8 }), { ...promo(COUPON, { discountedPrice: 15, isCoupon: 1 }), promoId: "p2" }],
+    promos: [
+      promo(MILK, { discountedPrice: 8 }),
+      { ...promo(COUPON, { discountedPrice: 15, isCoupon: 1 }), promoId: "p2" },
+      { ...promo(BULK, { discountedPrice: 6, minPurchaseAmt: 30 }), promoId: "p3" },
+    ],
   });
-  upsertUserStaples(db, "local", [{ query: MILK }, { query: COUPON }]);
+  upsertUserStaples(db, "local", [{ query: MILK }, { query: COUPON }, { query: BULK }]);
   const { deals } = JSON.parse(await call({ includeCoupons: true }));
   const byStaple = Object.fromEntries(deals.map((d) => [d.staple, d.priceHistory]));
   assert.equal(byStaple[MILK].status, "not_enough_history");
   assert.equal(byStaple[COUPON].status, "not_tracked");
+  // The basket (₪40) unlocks the "over ₪30" price, which history never records.
+  assert.equal(deals.find((d) => d.staple === BULK).lineTotal, 6);
+  assert.equal(byStaple[BULK].status, "not_tracked");
 });

@@ -1057,6 +1057,7 @@ export function computeBestLineTotal(
         discountedPrice: effDiscPrice,
         clubOnly: Boolean(p.clubOnly),
         isCoupon: Boolean(p.isCoupon),
+        ...(p.minPurchaseAmt > 0 ? { minPurchaseAmt: p.minPurchaseAmt } : {}),
         savings: Math.round((regularTotal - candidate) * 100) / 100,
       };
     }

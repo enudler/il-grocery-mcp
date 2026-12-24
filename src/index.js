@@ -127,11 +127,11 @@ async function applyVerifyStockToComparison(comparison) {
 
 const round2 = (n) => Math.round(n * 100) / 100;
 
-/** History holds public prices only, so a club or coupon deal gets no verdict. */
+/** History holds unconditional public prices only, so a club, coupon or minimum-purchase deal gets no verdict. */
 function dealPriceHistory(db, deal, barcode) {
   const shown = deal.appliedPromo ?? deal.stockUpTip;
-  if (shown.clubOnly || shown.isCoupon) {
-    return { status: "not_tracked", note: "History covers public prices only, not club or coupon prices." };
+  if (shown.clubOnly || shown.isCoupon || shown.minPurchaseAmt > 0) {
+    return { status: "not_tracked", note: "History covers public prices only, not club, coupon or minimum-purchase prices." };
   }
   return getPriceHistoryVerdict(db, { chain: deal.chain, barcode });
 }
