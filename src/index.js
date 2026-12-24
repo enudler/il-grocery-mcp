@@ -29,6 +29,7 @@ import {
   normalizeUnit,
 } from "./db.js";
 import { ALL_CHAINS, syncAll } from "./feeds.js";
+import { getPriceHistoryVerdict } from "./history.js";
 import * as rl from "./ramilevy.js";
 import * as sh from "./shufersal.js";
 import * as sp from "./selfpoint.js";
@@ -188,6 +189,15 @@ async function applyVerifyStockToComparison(comparison) {
 }
 
 const round2 = (n) => Math.round(n * 100) / 100;
+
+/** History holds unconditional public prices only, so a club, coupon or minimum-purchase deal gets no verdict. */
+function dealPriceHistory(db, deal, barcode) {
+  const shown = deal.appliedPromo ?? deal.stockUpTip;
+  if (shown.clubOnly || shown.isCoupon || shown.minPurchaseAmt > 0) {
+    return { status: "not_tracked", note: "History covers public prices only, not club, coupon or minimum-purchase prices." };
+  }
+  return getPriceHistoryVerdict(db, { chain: deal.chain, barcode });
+}
 
 /**
  * Look up 2-3 in-stock same-store alternatives for a missing/OOS cart item,
@@ -694,7 +704,7 @@ export function createServer() {
 
   server.tool(
     "grocery_staples_deals",
-    "Check which items from your saved weekly staples list are currently on sale or have active coupons across all synced Israeli supermarkets.",
+    "Check which items from your saved weekly staples list are currently on sale or have active coupons across all synced Israeli supermarkets. Each deal carries priceHistory: whether the public price is really low (lowest in the last 90 days), and separately whether the regular price was raised before or during the promo. History starts at the first sync after an item is saved; with less than 14 recorded days it makes no claim.",
     {
       includeClubPromos: z.boolean().default(false),
       includeCoupons: z.boolean().default(false),
@@ -705,10 +715,11 @@ export function createServer() {
       if (!staples.length) return "Your staples list is empty. Save your regular items with `grocery_staples_save` first.";
       const comp = compareBasket(db, staples, { mode: "cheapest_alternative", deliveryOnly: true, includeClubPromos, includeCoupons });
       const deals = [];
+      const barcodes = new Map();
       for (const row of comp.items) {
         for (const [chain, info] of Object.entries(row.perChain)) {
           if (info?.appliedPromo || info?.stockUpTip) {
-            deals.push({
+            const deal = {
               staple: row.query,
               chain,
               product: info.name,
@@ -716,7 +727,9 @@ export function createServer() {
               lineTotal: info.lineTotal,
               ...(info.appliedPromo ? { appliedPromo: info.appliedPromo } : {}),
               ...(info.stockUpTip ? { stockUpTip: info.stockUpTip } : {}),
-            });
+            };
+            barcodes.set(deal, info.barcode);
+            deals.push(deal);
           }
         }
       }
@@ -727,7 +740,7 @@ export function createServer() {
         ...(comp.cheapestChainNote ? { cheapestChainNote: comp.cheapestChainNote } : {}),
         topChains: comp.chains.slice(0, 5),
         activeDealsCount: deals.length,
-        deals: deals.slice(0, 25),
+        deals: deals.slice(0, 25).map((deal) => ({ ...deal, priceHistory: dealPriceHistory(db, deal, barcodes.get(deal)) })),
       };
     }),
   );
