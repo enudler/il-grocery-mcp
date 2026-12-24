@@ -12,7 +12,7 @@ Unofficial. Not affiliated with any supermarket chain.
 - Searches a chain's live online catalog for current price and stock.
 - Reads your orders and delivery slots, and re-prices your last order across all chains.
 - Fills, edits and clears your online cart, books a delivery slot and opens a placed order for editing. These are off unless the server sets `GROCERY_ALLOW_WRITES=true`. It never pays: checkout is a link you open yourself.
-- Keeps a saved weekly list ("staples") and shows which items are on sale today.
+- Keeps a saved weekly list ("staples") and shows which items are on sale today. Each sync also records the price of staple products once a day (kept 180 days), to tell whether a sale is really low.
 
 | Chain | Price feed | Live search | Cart | Orders | Delivery slots |
 |---|---|---|---|---|---|
@@ -178,7 +178,7 @@ Risky switch:
 | `grocery_staples_list` | Shows your saved weekly list. | No |
 | `grocery_staples_save` | Adds or updates items on your saved list. | Saves to your list on the server |
 | `grocery_staples_remove` | Removes items, or clears your saved list. | Removes from your list on the server |
-| `grocery_staples_deals` | Shows which saved items are on sale or have a coupon. | No |
+| `grocery_staples_deals` | Shows which saved items are on sale or have a coupon, and whether the price is really low (from 14 days of history). | No |
 | `grocery_get_cart` | Shows your online cart. | No (on Rami Levy it re-sends the saved cart to the store to price it) |
 | `grocery_compare_cart` | Prices your live cart at the other chains. | No (same Rami Levy note) |
 | `grocery_fill_cart` | Adds a list to your online cart (`merge`, or `replace` to empty it first) and returns the checkout link. | Changes your cart; off unless `GROCERY_ALLOW_WRITES=true` |

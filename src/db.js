@@ -1039,6 +1039,7 @@ export function computeBestLineTotal(
               savingsPercent: pct,
               description: desc,
               isCoupon: Boolean(p.isCoupon),
+              clubOnly: Boolean(p.clubOnly),
             };
           }
         }

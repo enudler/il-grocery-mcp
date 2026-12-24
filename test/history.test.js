@@ -5,9 +5,14 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import zlib from "node:zlib";
-import { initDb, upsertChainPrices, upsertChainPromos, upsertUserStaples, removeUserStaples } from "../src/db.js";
-import { syncAll } from "../src/feeds.js";
-import { recordStapleHistory, MAX_QUERIES, MAX_TRACKED, getPriceHistoryVerdict } from "../src/history.js";
+
+// A private data dir for the tool test, set before db.js reads it.
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "history-data-"));
+process.env.GROCERY_DATA_DIR = dataDir;
+test.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+const { initDb, getDb, upsertChainPrices, upsertChainPromos, upsertUserStaples, removeUserStaples } = await import("../src/db.js");
+const { syncAll } = await import("../src/feeds.js");
+const { recordStapleHistory, getPriceHistoryVerdict, MAX_QUERIES, MAX_TRACKED } = await import("../src/history.js");
 
 const tmpFile = (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "history-"));
@@ -362,4 +367,29 @@ test("without a complete record for today there is no verdict", () => {
   const partial = pastDays(repeat(20, [10]));
   partial.exec("UPDATE sync_meta SET history_ready = 0");
   assert.equal(verdict(partial).status, "no_price_today");
+});
+
+test("grocery_staples_deals carries a verdict per deal", async (t) => {
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  const { createServer } = await import("../src/index.js");
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "t", version: "0" });
+  await Promise.all([createServer().connect(a), client.connect(b)]);
+  t.after(() => client.close());
+  const call = async (args = {}) => (await client.callTool({ name: "grocery_staples_deals", arguments: args })).content[0].text;
+
+  assert.match(await call(), /staples list is empty/);
+
+  const db = getDb();
+  const COUPON = "7290000000017";
+  seedChain(db, "shufersal", [item(MILK, 10), item(COUPON, 20, "קפה טחון 200 גרם")], {
+    at: new Date(),
+    promos: [promo(MILK, { discountedPrice: 8 }), { ...promo(COUPON, { discountedPrice: 15, isCoupon: 1 }), promoId: "p2" }],
+  });
+  upsertUserStaples(db, "local", [{ query: MILK }, { query: COUPON }]);
+  const { deals } = JSON.parse(await call({ includeCoupons: true }));
+  const byStaple = Object.fromEntries(deals.map((d) => [d.staple, d.priceHistory]));
+  assert.equal(byStaple[MILK].status, "not_enough_history");
+  assert.equal(byStaple[COUPON].status, "not_tracked");
 });
