@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { CHAIN_PROFILES, compareBasket, estimateDeliveryFee, initDb, quoteDelivery, rankChains, upsertChainPrices } from "../src/db.js";
+import { formatRamiLevyCart } from "../src/ramilevy.js";
 
 function setMinOrder(t, chain, minOrder) {
   const original = CHAIN_PROFILES[chain];
@@ -70,6 +71,27 @@ test("a live cart fee comes first, including 0; a missing one falls back to the 
   for (const liveFee of [null, undefined]) {
     assert.equal(quoteDelivery("victory", 100, { liveFee }).estimatedDeliveryFee, 35.9);
   }
+});
+
+test("a Rami Levy cart without a fee line has no live fee, so the published fee applies; zero stays zero", () => {
+  const item = { id: 1, name: "קפה", quantity: 1, price: 300, finalPrice: 300 };
+  const feeLine = (price) => ({ id: 2, name: "מחיר משלוח", quantity: 1, price, finalPrice: price });
+  const quoteFor = (items) => {
+    const cart = formatRamiLevyCart({ price: 300, items });
+    assert.equal(cart.totalWithDelivery, 300 + (cart.deliveryFee ?? 0));
+    return { cart, quote: quoteDelivery("rami_levy", cart.subtotal, { liveFee: cart.deliveryFee }) };
+  };
+
+  for (const items of [[item], [item, feeLine(null)]]) {
+    const { cart, quote } = quoteFor(items);
+    assert.equal(cart.deliveryFee, null);
+    assert.equal(quote.deliveryFeeBasis, "published");
+    assert.equal(quote.estimatedDeliveryFee, 35.9);
+  }
+  const free = quoteFor([item, feeLine(0)]);
+  assert.equal(free.cart.deliveryFee, 0);
+  assert.equal(free.quote.deliveryFeeBasis, "cart");
+  assert.equal(free.quote.estimatedDeliveryFee, 0);
 });
 
 const PRODUCTS = [
