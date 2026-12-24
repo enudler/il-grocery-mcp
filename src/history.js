@@ -36,13 +36,16 @@ function stapleQueries(db) {
   return all.slice(0, MAX_QUERIES);
 }
 
+const nextTick = () => new Promise((resolve) => setImmediate(resolve));
+
 /** Remember the products `query` resolves to today: the same picks grocery_staples_deals shows. */
-function trackPicks(db, query, day) {
+async function trackPicks(db, query, day) {
   const quantities = db
     .prepare("SELECT quantity FROM user_staples WHERE query = ? GROUP BY quantity ORDER BY COUNT(*) DESC, quantity LIMIT ?")
     .all(query, MAX_QUANTITIES);
   const picks = new Map(); // chain -> barcode -> rank (0 = chosen, 1 = alternative)
-  for (const { quantity } of quantities) {
+  for (const [i, { quantity }] of quantities.entries()) {
+    if (i > 0) await nextTick(); // one basket comparison is the longest block
     const comp = compareBasket(db, [{ query, quantity }], { mode: "cheapest_alternative", deliveryOnly: true });
     for (const [chain, cell] of Object.entries(comp.items[0]?.perChain ?? {})) {
       if (!cell?.barcode) continue;
@@ -114,16 +117,16 @@ function writeRows(db, chain, exactBarcodes, now) {
 
 /**
  * Write today's history rows for the given freshly synced chains and drop rows past retention.
- * Yields between staples: node:sqlite is synchronous and the hosted server must stay responsive.
+ * Yields between comparisons: node:sqlite is synchronous and the hosted server must stay responsive.
  */
 export async function recordStapleHistory(db, chains, { now = new Date() } = {}) {
   const today = israelDay(now);
   const queries = chains.length ? stapleQueries(db) : [];
   if (chains.length) {
     for (const query of queries) {
-      await new Promise((resolve) => setImmediate(resolve));
+      await nextTick();
       try {
-        trackPicks(db, query, today);
+        await trackPicks(db, query, today);
       } catch (e) {
         // One bad saved query must not stop everyone else's history.
         console.error("Price history: could not resolve a staple:", e);
@@ -148,6 +151,29 @@ export async function recordStapleHistory(db, chains, { now = new Date() } = {})
     db.exec("ROLLBACK");
     throw e;
   }
+}
+
+const passes = new WeakMap(); // db -> { tail, next }
+
+/**
+ * recordStapleHistory for concurrent syncs: at most one pass runs and one waits to follow it.
+ * Callers that arrive before the waiting pass starts add their chains to it and share its outcome.
+ */
+export function recordStapleHistoryShared(db, chains) {
+  if (!passes.has(db)) passes.set(db, { tail: Promise.resolve(), next: null });
+  const state = passes.get(db);
+  if (!state.next) {
+    const next = { chains: new Set() };
+    // The tick lets callers released by the same chain sync join before the pass starts.
+    next.done = state.tail.then(nextTick).then(() => {
+      state.next = null;
+      return recordStapleHistory(db, [...next.chains]);
+    });
+    state.tail = next.done.catch(() => {}); // a failed pass must not block the one after it
+    state.next = next;
+  }
+  for (const chain of chains) state.next.chains.add(chain);
+  return state.next.done;
 }
 
 const shekels = (n) => `₪${Number.isInteger(n) ? n : n.toFixed(2)}`;

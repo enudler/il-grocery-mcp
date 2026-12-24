@@ -12,7 +12,7 @@ process.env.GROCERY_DATA_DIR = dataDir;
 test.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
 const { initDb, getDb, upsertChainPrices, upsertChainPromos, upsertUserStaples, removeUserStaples } = await import("../src/db.js");
 const { syncAll } = await import("../src/feeds.js");
-const { recordStapleHistory, getPriceHistoryVerdict, MAX_QUERIES, MAX_TRACKED } = await import("../src/history.js");
+const { recordStapleHistory, recordStapleHistoryShared, getPriceHistoryVerdict, MAX_QUERIES, MAX_TRACKED } = await import("../src/history.js");
 
 const tmpFile = (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "history-"));
@@ -285,6 +285,42 @@ test("concurrent syncs keep one row, and history survives a restart", async (t) 
   assert.deepEqual(history(reopened), rows);
   assert.deepEqual(tracked(reopened), picks);
   reopened.close();
+});
+
+/** Count recording passes: each one reads the saved queries once. */
+function countPasses(t, db) {
+  const prepare = db.prepare.bind(db);
+  const spy = t.mock.method(db, "prepare", prepare);
+  return () => spy.mock.calls.filter((c) => c.arguments[0].includes("FROM user_staples GROUP BY query")).length;
+}
+
+test("concurrent syncs share one recording pass", async (t) => {
+  stubFeeds(t, {});
+  const db = stapleDb();
+  const passes = countPasses(t, db);
+  await Promise.all(Array.from({ length: 5 }, () => syncAll({ chains: ["shufersal"], db })));
+  assert.equal(passes(), 1);
+  assert.deepEqual(recorded(db), ["shufersal:6:5"]);
+});
+
+test("callers arriving during a pass share one follow-up that covers all their chains", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const db = stapleDb();
+  for (const chain of ["shufersal", "wolt_market", "rami_levy"]) seedChain(db, chain, [item(MILK, 6)], { at: new Date() });
+  const passes = countPasses(t, db);
+  const first = recordStapleHistoryShared(db, ["shufersal"]);
+  while (passes() === 0) await new Promise((resolve) => setImmediate(resolve));
+  const late = [["wolt_market"], ["rami_levy"], ["wolt_market"]].map((chains) => recordStapleHistoryShared(db, chains));
+  await Promise.all([first, ...late]);
+  assert.equal(passes(), 2);
+  assert.deepEqual(history(db).map((r) => r.chain), ["rami_levy", "shufersal", "wolt_market"]);
+
+  // A failed pass reaches every caller that shared it and does not block the next one.
+  db.exec("ALTER TABLE price_history RENAME TO gone");
+  const failed = await Promise.allSettled([recordStapleHistoryShared(db, []), recordStapleHistoryShared(db, [])]);
+  assert.deepEqual(failed.map((r) => r.status), ["rejected", "rejected"]);
+  db.exec("ALTER TABLE gone RENAME TO price_history");
+  await recordStapleHistoryShared(db, ["shufersal"]);
 });
 
 test("a history failure does not fail the sync", async (t) => {

@@ -1,6 +1,6 @@
 import zlib from "node:zlib";
 import { getDb, upsertChainPrices, upsertChainPromos, isPromoExpired, isDummyPromoSku } from "./db.js";
-import { recordStapleHistory } from "./history.js";
+import { recordStapleHistoryShared } from "./history.js";
 
 const FETCH_TIMEOUT_MS = 30_000;
 const UA = "Mozilla/5.0 (il-grocery-mcp)";
@@ -684,7 +684,7 @@ export async function syncAll({ chains = ALL_CHAINS, stores = {}, db = getDb() }
     results.push(await inFlight.get(key));
   }
   try {
-    await recordStapleHistory(db, results.filter((r) => !r.error).map((r) => r.chain));
+    await recordStapleHistoryShared(db, results.filter((r) => !r.error).map((r) => r.chain));
   } catch (e) {
     console.error("Price history was not recorded:", e);
     // Copies: concurrent callers share the chain result objects.
