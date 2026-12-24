@@ -412,6 +412,30 @@ test("other stores and rows older than 90 days are ignored", () => {
   assert.deepEqual([v.daysRecorded, v.lowest90d], [20, 10]);
 });
 
+test("a promo longer than 60 days does not hide an earlier price rise", () => {
+  const v = verdict(pastDays([...repeat(20, [10]), ...repeat(16, [15]), ...repeat(80, [15, 12])]));
+  assert.deepEqual(
+    [v.regularRaisedBeforePromo, v.regularBefore, v.regularAtPromoStart, v.regularRaisedDuringPromo],
+    [true, 10, 15, false],
+  );
+  assert.match(v.note, /from ₪10 to ₪15 before this promo/);
+});
+
+test("a promo longer than 90 days finds the earlier price; the 90-day figures stay at 90 days", () => {
+  const v = verdict(pastDays([...repeat(30, [10]), ...repeat(10, [10, 5]), ...repeat(90, [10, 8])]));
+  assert.deepEqual([v.regularBefore, v.regularRaisedBeforePromo], [10, false]);
+  assert.deepEqual([v.daysRecorded, v.since, v.lowest90d], [90, dayBefore(89), 8]);
+  assert.ok(v.lowestOn >= dayBefore(89), v.lowestOn);
+});
+
+test("a row past retention that is not yet removed is not read", () => {
+  const db = pastDays(repeat(181, [10, 8]));
+  addDays(db, [[5]], { endsDaysAgo: 181 });
+  const v = verdict(db);
+  assert.equal(v.regularRaisedBeforePromo, null);
+  assert.equal("regularBefore" in v, false);
+});
+
 test("without a complete record for today there is no verdict", () => {
   const stale = pastDays([]);
   addDays(stale, repeat(20, [10]), { endsDaysAgo: 1 });
