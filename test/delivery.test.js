@@ -26,6 +26,7 @@ test("every profile has sound tiers, and every number has a source and date or s
     assert.equal(p.feeTiers[0].above, undefined, chain);
     p.feeTiers.forEach((tier, i) => {
       assert.ok(tier.fee >= 0, chain);
+      if (i >= 1) assert.ok(tier.above > 0, chain);
       if (i > 1) assert.ok(tier.above > p.feeTiers[i - 1].above, chain);
     });
     assert.equal(quoteDelivery(chain, 100).deliveryFeeVerified, Boolean(p.feeSource && p.feeCheckedAt), chain);
