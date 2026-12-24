@@ -6,17 +6,31 @@ export const HAZI_HINAM_CHECKOUT_URL = "https://shop.hazi-hinam.co.il/checkout";
 const UA = "Mozilla/5.0 (il-grocery-mcp)";
 const TIMEOUT_MS = 15_000;
 
-function authError(reason) {
+export class HaziHinamSignInError extends Error {}
+
+function connectAction() {
   const link = getConnectLink();
-  const action = link
+  return link
     ? `Open this one-time link to sign in to Hazi Hinam (no need to re-add the MCP): ${link}`
     : "Connect your Hazi Hinam account via OAuth.";
-  return new Error(`${reason} ${action}`);
 }
+
+function renewalSteps() {
+  const link = getConnectLink();
+  return [
+    "To renew it:",
+    link ? `1. Open this one-time link (valid 15 minutes): ${link}` : "1. Open the server's sign-in page",
+    "2. Log in on https://shop.hazi-hinam.co.il",
+    "3. In DevTools > Application > Cookies, copy the value of H_Authentication",
+    "4. Paste it in the Hazi Hinam tab of that page. Do not paste it in the chat.",
+  ].join("\n");
+}
+
+const expiredError = () => new HaziHinamSignInError(`Your Hazi Hinam sign-in has expired. ${renewalSteps()}`);
 
 function getAuth() {
   const sess = getUserSession().hazi_hinam ?? {};
-  if (!sess.authCookie) throw authError("Hazi Hinam is not connected for this session.");
+  if (!sess.authCookie) throw new Error(`Hazi Hinam is not connected for this session. ${connectAction()}`);
   return sess;
 }
 
@@ -26,8 +40,20 @@ export async function verifyHaziHinamCookie(pasted) {
   // Checked before fetch: its "invalid header value" error quotes the whole cookie.
   if (/[^\x20-\x7e]/.test(pasted)) throw new Error("That is not a valid cookie value.");
   const auth = { authCookie: pasted.match(/H_Authentication=([^;\s]+)/)?.[1] ?? pasted };
+  try {
+    return await requireSignedIn(auth);
+  } catch (e) {
+    if (!(e instanceof HaziHinamSignInError)) throw e;
+    throw new Error("That Hazi Hinam cookie is not from a logged-in session (it may have expired). Log in on the site and copy H_Authentication again.");
+  }
+}
+
+// Every operation asks who is signed in first, so an empty cart is only believed, and a change only sent, for a
+// live sign-in. A request with no cookie gets 401; what an expired one gets is unseen, so a reply without UserInfo
+// counts as signed out too.
+async function requireSignedIn(auth = getAuth()) {
   const info = await hhRequest("user/info", { auth });
-  if (!info?.Results?.UserInfo) throw new Error("That Hazi Hinam cookie is not from a logged-in session. Log in on the site and copy H_Authentication again.");
+  if (!info?.Results?.UserInfo) throw expiredError();
   return auth;
 }
 
@@ -73,7 +99,7 @@ async function hhRequest(path, { method = "GET", body, auth = getAuth() } = {}) 
     // non-JSON
   }
   if (res.status === 401 || res.status === 403) {
-    throw authError("Your Hazi Hinam session expired.");
+    throw expiredError();
   }
   if (!res.ok) {
     const detail = json?.Message ?? json?.message;
@@ -97,6 +123,7 @@ function mapItem(it) {
 }
 
 export async function searchHaziHinamOnline(query, { limit = 15 } = {}) {
+  await requireSignedIn();
   const data = await hhRequest("item/getItemsBySearch", {
     method: "POST",
     body: {
@@ -114,6 +141,7 @@ export async function searchHaziHinamOnline(query, { limit = 15 } = {}) {
 }
 
 export async function getHaziHinamDeliverySlots() {
+  await requireSignedIn();
   const data = await hhRequest("delivery/getNextDeliveries");
   const raw = data?.Results ?? data?.Deliveries ?? (Array.isArray(data) ? data : []);
   const list = Array.isArray(raw) ? raw : Object.values(raw).flat();
@@ -131,6 +159,7 @@ export async function getHaziHinamDeliverySlots() {
 }
 
 export async function getHaziHinamOrders({ limit = 10 } = {}) {
+  await requireSignedIn();
   const data = await hhRequest("order/history");
   const rows = data?.Results ?? data?.Orders ?? (Array.isArray(data) ? data : []);
   return {
@@ -148,6 +177,7 @@ export async function getHaziHinamOrders({ limit = 10 } = {}) {
 }
 
 export async function getHaziHinamCart() {
+  await requireSignedIn();
   const data = await hhRequest("item/getItemsInCart");
   const items = (data?.Results?.CartItems?.Items ?? []).map((it) => ({
     ...mapItem(it),
@@ -191,6 +221,7 @@ export async function removeFromHaziHinamCart(ids) {
 }
 
 export async function clearHaziHinamCart() {
+  await requireSignedIn();
   await hhRequest("item/removeItemsInCart", { method: "DELETE" });
   return { chain: "hazi_hinam", cleared: true, checkoutUrl: HAZI_HINAM_CHECKOUT_URL };
 }
