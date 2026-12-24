@@ -154,6 +154,7 @@ test("the per-query and staple-count caps hold", async (t) => {
     await recordStapleHistory(db, ["shufersal"], { now });
     assert.ok(tracked(db).length <= MAX_TRACKED, `day ${day}: ${tracked(db).length}`);
   }
+  assert.equal(tracked(db).length, MAX_TRACKED);
 
   const many = initDb(":memory:");
   const barcodes = Array.from({ length: MAX_QUERIES + 5 }, (_, i) => String(7290000100000 + i));
@@ -163,6 +164,7 @@ test("the per-query and staple-count caps hold", async (t) => {
   await recordStapleHistory(many, ["shufersal"], { now: NOON });
   const exact = new Set(history(many).map((r) => r.barcode));
   assert.ok(exact.size >= MAX_QUERIES && exact.size < barcodes.length, String(exact.size));
+  assert.equal(many.prepare("SELECT COUNT(DISTINCT query) AS n FROM staple_tracked").get().n, MAX_QUERIES);
 });
 
 test("no staples, an empty query and an unmatched query write nothing", async () => {
