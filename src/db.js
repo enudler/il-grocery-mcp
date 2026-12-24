@@ -540,6 +540,23 @@ export function initDb(filePath) {
       updated_at TEXT NOT NULL,
       PRIMARY KEY (user_key, query)
     );
+    CREATE TABLE IF NOT EXISTS price_history (
+      chain TEXT NOT NULL,
+      barcode TEXT NOT NULL,
+      day TEXT NOT NULL,
+      store_id TEXT NOT NULL,
+      regular_price REAL NOT NULL,
+      promo_price REAL,
+      promo_min_qty REAL,
+      PRIMARY KEY (chain, barcode, day)
+    );
+    CREATE TABLE IF NOT EXISTS staple_tracked (
+      query TEXT NOT NULL,
+      chain TEXT NOT NULL,
+      barcode TEXT NOT NULL,
+      last_picked TEXT NOT NULL,
+      PRIMARY KEY (query, chain, barcode)
+    );
   `);
 
   // Safe migrations for existing DBs
@@ -555,6 +572,8 @@ export function initDb(filePath) {
   addColumnIfMissing(db, "sync_meta", "store_name", "TEXT NOT NULL DEFAULT ''");
   addColumnIfMissing(db, "sync_meta", "channel", "TEXT NOT NULL DEFAULT 'in_store'");
   addColumnIfMissing(db, "sync_meta", "price_source", "TEXT NOT NULL DEFAULT 'in_store_fallback'");
+  // 1 only while prices and promos come from the same successful sync (see history.js).
+  addColumnIfMissing(db, "sync_meta", "history_ready", "INTEGER NOT NULL DEFAULT 0");
   db.exec("CREATE INDEX IF NOT EXISTS idx_prices_norm_name ON prices(norm_name)");
 
   // Backfill norm_name on existing rows once or after normalization schema upgrade
@@ -633,7 +652,8 @@ export function upsertChainPrices(
         price_source = excluded.price_source,
         file_name = excluded.file_name,
         item_count = excluded.item_count,
-        synced_at = excluded.synced_at
+        synced_at = excluded.synced_at,
+        history_ready = 0
     `).run(chain, storeId, subChainId, storeName, effChannel, effPriceSource, fileName, count, now);
     db.exec("COMMIT");
     return { chain, storeId, subChainId, storeName, channel: effChannel, priceSource: effPriceSource, fileName, itemCount: count, syncedAt: now };
@@ -689,7 +709,7 @@ export function getSyncStatus(db) {
     .all();
 }
 
-function getPromosForBarcodes(db, barcodes) {
+export function getPromosForBarcodes(db, barcodes) {
   if (!barcodes.length) return new Map();
   const ph = barcodes.map(() => "?").join(",");
   const rows = db.prepare(`SELECT * FROM promos WHERE barcode IN (${ph})`).all(...barcodes);
