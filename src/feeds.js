@@ -1,5 +1,6 @@
 import zlib from "node:zlib";
 import { getDb, upsertChainPrices, upsertChainPromos, isPromoExpired, isDummyPromoSku } from "./db.js";
+import { recordStapleHistory } from "./history.js";
 
 const FETCH_TIMEOUT_MS = 30_000;
 const UA = "Mozilla/5.0 (il-grocery-mcp)";
@@ -353,6 +354,12 @@ async function fetchChecked(url, opts = {}) {
   return res;
 }
 
+/** Flag promos taken from another branch's file: they are shown, but never written to price history. */
+function markPromoStore(promos, fileName, storeId) {
+  const fileStore = extractStoreIdFromFileName(fileName);
+  return Object.assign(promos, { otherStore: Boolean(fileStore && fileStore !== storeId) });
+}
+
 const emptyCatalog = () => ({ stores: new Map(), eilatStores: new Set(), onlineStores: [] });
 
 function buildPriceData({ chain, fileName, xml, fallbackStoreId, catalog = null, isOnlineFeed = false, defaultOnlineName = "", items = null }) {
@@ -436,7 +443,7 @@ export async function fetchCarrefourPromos(storeId) {
   const fileName = pickStoreFile(all, storeId ? [storeId] : CARREFOUR_ONLINE_STORES, { chain: "carrefour", onlineStoreIds: CARREFOUR_ONLINE_STORES });
   if (!fileName) return null;
   const buf = Buffer.from(await (await fetchChecked(`https://prices.carrefour.co.il/${datePath}/${fileName}`)).arrayBuffer());
-  return parsePromoXml(decodeXmlBuffer(buf));
+  return markPromoStore(parsePromoXml(decodeXmlBuffer(buf)), fileName, normalizeStoreId(storeId));
 }
 
 /** Generic CerberusFTP fetcher for publishedprices.co.il chains */
@@ -549,7 +556,9 @@ async function fetchCerberusChain(chain, storeId) {
   if (!promoFiles.length) promoFiles = await listFiles(`-${priceData.storeId}-`, /^PromoFull.*\.gz$/i);
   if (!promoFiles.length) promoFiles = await listFiles("PromoFull", /^PromoFull.*\.gz$/i);
   const promoFile = pickStoreFile(promoFiles, priceData.storeId, { chain, eilatStores: catalog.eilatStores });
-  const promos = promoFile ? parsePromoXml(decodeXmlBuffer(await downloadFile(promoFile))) : [];
+  const promos = promoFile
+    ? markPromoStore(parsePromoXml(decodeXmlBuffer(await downloadFile(promoFile))), promoFile, priceData.storeId)
+    : [];
 
   return { priceData, promos };
 }
@@ -594,7 +603,7 @@ async function fetchHaziHinam(storeId = "103") {
   let promos = [];
   if (promoUrl) {
     const prRes = await fetch(promoUrl, { headers: { "User-Agent": UA }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-    if (prRes.ok) promos = parsePromoXml(decodeXmlBuffer(Buffer.from(await prRes.arrayBuffer())));
+    if (prRes.ok) promos = markPromoStore(parsePromoXml(decodeXmlBuffer(Buffer.from(await prRes.arrayBuffer()))), promoUrl, priceData.storeId);
   }
   return { priceData, promos };
 }
@@ -628,7 +637,7 @@ async function fetchWoltMarket(storeId = "001") {
   let promos = [];
   if (promoRel) {
     const prRes = await fetch(new URL(promoRel, base).toString(), { headers: { "User-Agent": UA }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-    if (prRes.ok) promos = parsePromoXml(decodeXmlBuffer(Buffer.from(await prRes.arrayBuffer())));
+    if (prRes.ok) promos = markPromoStore(parsePromoXml(decodeXmlBuffer(Buffer.from(await prRes.arrayBuffer()))), promoRel, priceData.storeId);
   }
   return { priceData, promos };
 }
@@ -656,6 +665,8 @@ async function syncChain(chain, storeId, db) {
     const { priceData, promos } = await fetchChainFeed(chain, storeId);
     const meta = upsertChainPrices(db, priceData);
     const promoCount = promos && promos.length ? upsertChainPromos(db, { chain, promos }) : promos === null ? null : 0;
+    // No await since the price upsert: prices and promos are both from this sync.
+    if (promoCount > 0 && !promos.otherStore) db.prepare("UPDATE sync_meta SET history_ready = 1 WHERE chain = ?").run(chain);
     return { ...meta, promoCount };
   } catch (e) {
     return { chain, error: String(e?.message ?? e) };
@@ -671,6 +682,13 @@ export async function syncAll({ chains = ALL_CHAINS, stores = {}, db = getDb() }
     const key = `${chain}:${stores[chain] ?? ""}`;
     if (!inFlight.has(key)) inFlight.set(key, syncChain(chain, stores[chain], db).finally(() => inFlight.delete(key)));
     results.push(await inFlight.get(key));
+  }
+  try {
+    await recordStapleHistory(db, results.filter((r) => !r.error).map((r) => r.chain));
+  } catch (e) {
+    console.error("Price history was not recorded:", e);
+    // Copies: concurrent callers share the chain result objects.
+    return results.map((r) => (r.error ? r : { ...r, historyError: String(e?.message ?? e) }));
   }
   return results;
 }

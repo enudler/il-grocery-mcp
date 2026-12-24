@@ -4,7 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import zlib from "node:zlib";
 import { initDb, upsertChainPrices, upsertChainPromos, upsertUserStaples, removeUserStaples } from "../src/db.js";
+import { syncAll } from "../src/feeds.js";
 import { recordStapleHistory, MAX_QUERIES, MAX_TRACKED } from "../src/history.js";
 
 const tmpFile = (t) => {
@@ -175,4 +177,115 @@ test("rows older than 180 days are removed, also when no chain synced", async ()
   insert.run(MILK, "2026-06-26");
   await recordStapleHistory(db, [], { now: NOON });
   assert.deepEqual(history(db).map((r) => r.day), ["2026-06-27"]);
+});
+
+/**
+ * Stub the Shufersal and Wolt Market feeds. Each mode is "ok", "fail", "timeout", "empty",
+ * or for promos "otherStore" (a file from another branch).
+ */
+function stubFeeds(t, modes) {
+  const realFetch = globalThis.fetch;
+  t.after(() => (globalThis.fetch = realFetch));
+  t.mock.method(console, "error", () => {});
+  const gz = (xml) => new Response(zlib.gzipSync(Buffer.from(xml)));
+  const priceXml = (price, mode) =>
+    mode === "empty" ? "<Items></Items>" : `<Items><Item><ItemCode>${MILK}</ItemCode><ItemName>חלב</ItemName><ItemPrice>${price}</ItemPrice></Item></Items>`;
+  const promoXml = (mode) =>
+    mode === "empty"
+      ? "<Promotions></Promotions>"
+      : `<Promotions><Promotion><PromotionID>1</PromotionID><PromotionDescription>מבצע</PromotionDescription><DiscountedPrice>5</DiscountedPrice><PromotionItems><Item><ItemCode>${MILK}</ItemCode></Item></PromotionItems></Promotion></Promotions>`;
+  const check = (mode) => {
+    if (mode === "timeout") throw new DOMException("timed out", "TimeoutError");
+    if (mode === "fail") throw new Error("network down");
+  };
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    const chain = url.includes("shufersal") ? "shufersal" : "wolt_market";
+    const m = { price: "ok", promo: "ok", value: 6, ...modes[chain] };
+    const isPromo = /PromoFull|catID=4/.test(url);
+    if (url.endsWith("index.html")) return new Response('<a href="2026-12-24.html">d</a>');
+    if (url.endsWith("2026-12-24.html")) {
+      const promoStore = m.promo === "otherStore" ? "002" : "001";
+      return new Response(`<a href="PriceFull7290-001-202612240000.gz">p</a><a href="PromoFull7290-${promoStore}-202612240000.gz">q</a>`);
+    }
+    check(isPromo ? m.promo : m.price);
+    if (url.includes("catID=")) {
+      const kind = isPromo ? "PromoFull" : "PriceFull";
+      return new Response(`<a href="https://files.shufersal.test/${kind}7290-413-202612240000.gz">f</a>`);
+    }
+    return gz(isPromo ? promoXml(m.promo) : priceXml(m.value, m.price));
+  };
+}
+
+const CHAINS = ["shufersal", "wolt_market"];
+const stapleDb = (file = ":memory:") => {
+  const db = initDb(file);
+  upsertUserStaples(db, "a", [{ query: MILK }]);
+  return db;
+};
+const recorded = (db) => history(db).map((r) => `${r.chain}:${r.regular_price}:${r.promo_price}`);
+
+test("a failed or partial sync writes no row, and the other chain is still recorded", async (t) => {
+  const modes = {};
+  stubFeeds(t, modes);
+  const bad = [
+    { price: "fail" },
+    { price: "timeout" },
+    { price: "empty" },
+    { promo: "fail" },
+    { promo: "timeout" },
+    { promo: "empty" },
+  ];
+  for (const mode of bad) {
+    const db = stapleDb();
+    // Old promos from an earlier sync are still in the table.
+    upsertChainPromos(db, { chain: "shufersal", promos: [promo(MILK, { discountedPrice: 1 })] });
+    modes.shufersal = mode;
+    await syncAll({ chains: CHAINS, db });
+    assert.deepEqual(recorded(db), ["wolt_market:6:5"], JSON.stringify(mode));
+  }
+  const db = stapleDb();
+  modes.shufersal = {};
+  modes.wolt_market = { promo: "otherStore" };
+  await syncAll({ chains: CHAINS, db });
+  assert.deepEqual(recorded(db), ["shufersal:6:5"]);
+});
+
+test("a later failed sync leaves the day's row alone, and a retry records once", async (t) => {
+  const modes = { shufersal: { price: "fail" } };
+  stubFeeds(t, modes);
+  const db = stapleDb();
+  await syncAll({ chains: ["shufersal"], db });
+  assert.deepEqual(recorded(db), []);
+  modes.shufersal = {};
+  await syncAll({ chains: ["shufersal"], db });
+  assert.deepEqual(recorded(db), ["shufersal:6:5"]);
+  modes.shufersal = { value: 9, promo: "fail" };
+  await syncAll({ chains: ["shufersal"], db });
+  assert.deepEqual(recorded(db), ["shufersal:6:5"]);
+});
+
+test("concurrent syncs keep one row, and history survives a restart", async (t) => {
+  stubFeeds(t, {});
+  const file = tmpFile(t);
+  const db = stapleDb(file);
+  await Promise.all([syncAll({ chains: ["shufersal"], db }), syncAll({ chains: ["shufersal"], db })]);
+  const rows = history(db);
+  const picks = tracked(db);
+  assert.equal(rows.length, 1);
+  db.close();
+  const reopened = initDb(file);
+  assert.deepEqual(history(reopened), rows);
+  assert.deepEqual(tracked(reopened), picks);
+  reopened.close();
+});
+
+test("a history failure does not fail the sync", async (t) => {
+  stubFeeds(t, {});
+  const db = stapleDb();
+  db.exec("DROP TABLE price_history");
+  const [result] = await syncAll({ chains: ["shufersal"], db });
+  assert.equal(result.error, undefined);
+  assert.equal(result.itemCount, 1);
+  assert.match(result.historyError, /price_history/);
 });
