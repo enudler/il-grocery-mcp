@@ -462,27 +462,88 @@ function addColumnIfMissing(db, table, col, def) {
   if (!cols.includes(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
 }
 
+const ICE_2026_07 = "https://www.ice.co.il/consumerism/news/article/1119529";
+const SHUFERSAL_TERMS = "https://www.shufersal.co.il/online/he/regu-online";
+const RAMI_LEVY_DELIVERIES = "https://www.rami-levy.co.il/he/orders-and-deliveries";
+const VICTORY_TERMS = "https://www.victoryonline.co.il/terms";
+
+// feeTiers is ascending: the last tier whose `above` the basket strictly exceeds applies.
+// A fee or minimum is verified only with both a source and a checked date; otherwise leave them null.
+function deliveryProfile(name, speedTier, typicalSpeed, feeTiers, extra = {}) {
+  return {
+    name,
+    onlineDelivery: speedTier !== "in_store_only",
+    speedTier,
+    typicalSpeed,
+    feeTiers,
+    feeCheckedAt: null,
+    feeSource: null,
+    minOrder: null,
+    minOrderCheckedAt: null,
+    minOrderSource: null,
+    ...extra,
+  };
+}
+const feeFrom = (feeSource, feeCheckedAt) => ({ feeSource, feeCheckedAt });
+const SAME_DAY = "same_or_next_day";
+
 export const CHAIN_PROFILES = {
-  wolt_market: { name: "Wolt Market", onlineDelivery: true, typicalDeliveryFee: 14, freeDeliveryOver: null, speedTier: "express", typicalSpeed: "20–40 min" },
-  ampm: { name: "AM:PM", onlineDelivery: true, typicalDeliveryFee: 19.9, freeDeliveryOver: null, speedTier: "express", typicalSpeed: "30–60 min" },
-  shufersal: { name: "Shufersal Online", onlineDelivery: true, typicalDeliveryFee: 35.9, freeDeliveryOver: 750, speedTier: "same_or_next_day", typicalSpeed: "Same/next day (2h window)" },
-  rami_levy: { name: "Rami Levy", onlineDelivery: true, typicalDeliveryFee: 35.9, freeDeliveryOver: null, speedTier: "same_or_next_day", typicalSpeed: "Same/next day (2h window)" },
-  carrefour: { name: "Carrefour Israel", onlineDelivery: true, typicalDeliveryFee: 29.9, freeDeliveryOver: 750, speedTier: "same_or_next_day", typicalSpeed: "Same/next day" },
-  tiv_taam: { name: "Tiv Taam", onlineDelivery: true, typicalDeliveryFee: 29.9, freeDeliveryOver: 750, speedTier: "same_or_next_day", typicalSpeed: "Same/next day (incl. Shabbat)" },
-  victory: { name: "Victory Online", onlineDelivery: true, typicalDeliveryFee: 29.9, freeDeliveryOver: null, speedTier: "same_or_next_day", typicalSpeed: "Same/next day" },
-  hazi_hinam: { name: "Hazi Hinam", onlineDelivery: true, typicalDeliveryFee: 29.9, freeDeliveryOver: null, speedTier: "same_or_next_day", typicalSpeed: "Same/next day" },
-  keshet: { name: "Keshet Teamim", onlineDelivery: true, typicalDeliveryFee: 29.9, freeDeliveryOver: null, speedTier: "same_or_next_day", typicalSpeed: "Same/next day" },
-  freshmarket: { name: "Freshmarket", onlineDelivery: true, typicalDeliveryFee: 29.9, freeDeliveryOver: null, speedTier: "same_or_next_day", typicalSpeed: "Same/next day" },
-  machsanei_hashuk: { name: "Machsanei HaShuk", onlineDelivery: true, typicalDeliveryFee: 29.9, freeDeliveryOver: null, speedTier: "same_or_next_day", typicalSpeed: "Same/next day" },
-  yohananof: { name: "Yohananof", onlineDelivery: false, typicalDeliveryFee: 0, freeDeliveryOver: null, speedTier: "in_store_only", typicalSpeed: "In-store only" },
-  osher_ad: { name: "Osher Ad", onlineDelivery: false, typicalDeliveryFee: 0, freeDeliveryOver: null, speedTier: "in_store_only", typicalSpeed: "In-store only" },
+  wolt_market: deliveryProfile("Wolt Market", "express", "20–40 min", [{ fee: 14 }]),
+  ampm: deliveryProfile("AM:PM", "express", "30–60 min", [{ fee: 19.9 }]),
+  shufersal: deliveryProfile("Shufersal Online", SAME_DAY, "Same/next day (2h window)", [{ fee: 35.9 }], feeFrom(SHUFERSAL_TERMS, "2026-12-24")),
+  rami_levy: deliveryProfile("Rami Levy", SAME_DAY, "Same/next day (2h window)", [{ fee: 35.9 }], feeFrom(RAMI_LEVY_DELIVERIES, "2026-12-24")),
+  carrefour: deliveryProfile("Carrefour Israel", SAME_DAY, "Same/next day", [{ fee: 29.9 }], feeFrom(ICE_2026_07, "2026-07")),
+  // The article says the free-over-750 offer is valid until 2027-12-31.
+  tiv_taam: deliveryProfile("Tiv Taam", SAME_DAY, "Same/next day (incl. Shabbat)", [{ fee: 29.9 }, { above: 750, fee: 0 }], feeFrom(ICE_2026_07, "2026-07")),
+  victory: deliveryProfile("Victory Online", SAME_DAY, "Same/next day", [{ fee: 35.9 }], {
+    ...feeFrom(VICTORY_TERMS, "2026-12-24"),
+    minOrder: 250,
+    minOrderCheckedAt: "2026-12-24",
+    minOrderSource: VICTORY_TERMS,
+  }),
+  hazi_hinam: deliveryProfile("Hazi Hinam", SAME_DAY, "Same/next day", [{ fee: 29.9 }]),
+  keshet: deliveryProfile("Keshet Teamim", SAME_DAY, "Same/next day", [{ fee: 29.9 }, { above: 750, fee: 14.9 }], feeFrom(ICE_2026_07, "2026-07")),
+  freshmarket: deliveryProfile("Freshmarket", SAME_DAY, "Same/next day", [{ fee: 29.9 }]),
+  machsanei_hashuk: deliveryProfile("Machsanei HaShuk", SAME_DAY, "Same/next day", [{ fee: 29.9 }]),
+  yohananof: deliveryProfile("Yohananof", "in_store_only", "In-store only", []),
+  osher_ad: deliveryProfile("Osher Ad", "in_store_only", "In-store only", []),
 };
 
+function chainProfile(chain) {
+  return CHAIN_PROFILES[chain] ?? deliveryProfile(chain, SAME_DAY, "Same/next day", [{ fee: 29.9 }]);
+}
+
+/** Delivery fee and minimum order for a basket. A numeric `liveFee` (from a real cart) comes before the published tiers. */
+export function quoteDelivery(chain, basketTotal, { liveFee } = {}) {
+  const p = chainProfile(chain);
+  const isLive = typeof liveFee === "number";
+  let basis = "cart";
+  let fee = liveFee;
+  if (!isLive) {
+    if (!p.onlineDelivery) {
+      basis = "none";
+      fee = 0;
+    } else {
+      basis = p.feeSource && p.feeCheckedAt ? "published" : "unverified";
+      fee = p.feeTiers.findLast((t) => t.above === undefined || basketTotal > t.above).fee;
+    }
+  }
+  const published = basis === "published";
+  return {
+    estimatedDeliveryFee: fee,
+    deliveryFeeBasis: basis,
+    deliveryFeeVerified: isLive || published,
+    deliveryFeeCheckedAt: isLive ? new Date().toISOString().slice(0, 10) : published ? p.feeCheckedAt : null,
+    deliveryFeeSource: published ? p.feeSource : null,
+    minOrder: p.minOrder,
+    minOrderCheckedAt: p.minOrderCheckedAt,
+    minOrderSource: p.minOrderSource,
+    belowMinOrder: !p.onlineDelivery || p.minOrder === null ? null : basketTotal < p.minOrder,
+  };
+}
+
 export function estimateDeliveryFee(chain, basketTotal) {
-  const p = CHAIN_PROFILES[chain];
-  if (!p || !p.onlineDelivery) return 0;
-  if (p.freeDeliveryOver && basketTotal >= p.freeDeliveryOver) return 0;
-  return p.typicalDeliveryFee;
+  return quoteDelivery(chain, basketTotal).estimatedDeliveryFee;
 }
 
 export function initDb(filePath) {
