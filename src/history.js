@@ -185,35 +185,37 @@ export function getPriceHistoryVerdict(db, { chain, barcode, now = new Date() })
   const lowestRow = rows.findLast((r) => effective(r) <= lowest + 0.005);
   const todayPrice = effective(last);
 
-  // Was the regular price raised in the days before the current promo started?
-  let raised; // undefined = no promo today, null = unknown
-  let regularBefore;
+  // Did the regular price go up shortly before the current promo started, or while it ran?
+  let promoRise = {};
+  const remarks = [];
   if (last.promo !== null) {
-    const start = rows[rows.findLastIndex((r) => r.promo === null) + 1].day;
+    const startIndex = rows.findLastIndex((r) => r.promo === null) + 1;
+    const start = rows[startIndex].day;
+    const atStart = rows[startIndex].regular;
     const from = addDays(start, -RAISE_WINDOW);
     const before = rows.filter((r) => r.day >= from && r.day < start);
-    if (before.length) {
-      regularBefore = Math.min(...before.map((r) => r.regular));
-      raised = last.regular > regularBefore + 0.005;
-    } else {
-      raised = null;
-    }
+    const regularBefore = before.length ? Math.min(...before.map((r) => r.regular)) : null;
+    const raisedBefore = regularBefore === null ? null : atStart > regularBefore + 0.005;
+    const raisedDuring = last.regular > atStart + 0.005;
+    promoRise = {
+      regularRaisedBeforePromo: raisedBefore,
+      regularRaisedDuringPromo: raisedDuring,
+      ...(regularBefore === null ? {} : { regularBefore }),
+      regularAtPromoStart: atStart,
+      regularNow: last.regular,
+    };
+    if (raisedBefore) remarks.push(`The regular price went up from ${shekels(regularBefore)} to ${shekels(atStart)} before this promo.`);
+    if (raisedBefore === null) remarks.push("The price before this promo is unknown.");
+    if (raisedDuring) remarks.push(`The regular price went up from ${shekels(atStart)} to ${shekels(last.regular)} during this promo.`);
   }
-  const isLowToday = raised === true ? false : raised === null ? null : todayPrice <= lowest + 0.005;
+  const isLowToday = todayPrice <= lowest + 0.005;
 
   const period = daysRecorded === LOOKBACK ? `in ${LOOKBACK} days` : `of ${daysRecorded} recorded days in the last ${LOOKBACK}`;
   const todayText = `${shekels(todayPrice)}${whenBuying(minQtyOf(last))}`;
   const lowestText = `${shekels(lowest)}${whenBuying(minQtyOf(lowestRow))}`;
-  let note;
-  if (raised === true) {
-    note = `Not a real low: the regular price went up from ${shekels(regularBefore)} to ${shekels(last.regular)} before this promo.`;
-  } else if (raised === null) {
-    note = `The price before this promo is unknown, so it is not called a low. Lowest ${period}: ${lowestText}.`;
-  } else if (isLowToday) {
-    note = `Today's ${todayText} is the lowest ${period}.`;
-  } else {
-    note = `Not the lowest: ${lowestText} on ${lowestRow.day} was the lowest ${period}; today is ${todayText}.`;
-  }
+  const priceNote = isLowToday
+    ? `Today's ${todayText} is the lowest ${period}.`
+    : `Not the lowest: ${lowestText} on ${lowestRow.day} was the lowest ${period}; today is ${todayText}.`;
 
   return {
     status: "ok",
@@ -224,13 +226,7 @@ export function getPriceHistoryVerdict(db, { chain, barcode, now = new Date() })
     todayPrice,
     todayMinQty: minQtyOf(last),
     isLowToday,
-    ...(raised === undefined
-      ? {}
-      : {
-          regularRaisedBeforePromo: raised,
-          ...(raised === null ? {} : { regularBefore }),
-          regularNow: last.regular,
-        }),
-    note,
+    ...promoRise,
+    note: [priceNote, ...remarks].join(" "),
   };
 }

@@ -339,18 +339,33 @@ test("today is a low only when nothing earlier was cheaper", () => {
   assert.match(plain.note, /lowest in 90 days/);
 });
 
-test("a price raised before the promo is not a low", () => {
-  const v = verdict(pastDays([...repeat(20, [10]), ...repeat(5, [15]), ...repeat(3, [15, 9.5])]));
-  assert.deepEqual([v.regularRaisedBeforePromo, v.isLowToday, v.regularBefore, v.regularNow], [true, false, 10, 15]);
-  assert.match(v.note, /from ₪10 to ₪15/);
+test("a raised regular price is reported apart from whether today is the lowest price", () => {
+  const notLow = verdict(pastDays([...repeat(20, [10]), ...repeat(5, [15]), ...repeat(3, [15, 12])]));
+  assert.deepEqual(
+    [notLow.isLowToday, notLow.regularRaisedBeforePromo, notLow.regularRaisedDuringPromo, notLow.regularBefore, notLow.regularNow],
+    [false, true, false, 10, 15],
+  );
+  assert.match(notLow.note, /^Not the lowest.*from ₪10 to ₪15 before this promo\./);
+
+  const low = verdict(pastDays([...repeat(20, [10]), [10.1, 5]]));
+  assert.deepEqual([low.isLowToday, low.regularRaisedBeforePromo, low.lowest90d, low.todayPrice], [true, true, 5, 5]);
+  assert.match(low.note, /^Today's ₪5 is the lowest.*from ₪10 to ₪10\.10 before this promo\./);
 
   const old = verdict(pastDays([...repeat(10, [10]), ...repeat(31, [15]), [15, 9.5]]));
   assert.deepEqual([old.regularRaisedBeforePromo, old.isLowToday], [false, true]);
 });
 
-test("a promo through the whole history makes no low claim", () => {
+test("a rise in the middle of a promo is not said to be before it", () => {
+  const v = verdict(pastDays([...repeat(20, [10]), ...repeat(3, [10, 8]), ...repeat(2, [11, 8])]));
+  assert.deepEqual([v.regularRaisedBeforePromo, v.regularRaisedDuringPromo, v.isLowToday], [false, true, true]);
+  assert.match(v.note, /from ₪10 to ₪11 during this promo/);
+  assert.doesNotMatch(v.note, /before this promo/);
+});
+
+test("a promo through the whole history leaves the earlier price unknown", () => {
   const v = verdict(pastDays(repeat(20, [10, 8])));
-  assert.deepEqual([v.status, v.regularRaisedBeforePromo, v.isLowToday], ["ok", null, null]);
+  assert.deepEqual([v.status, v.regularRaisedBeforePromo, v.isLowToday], ["ok", null, true]);
+  assert.match(v.note, /price before this promo is unknown/);
 });
 
 test("other stores and rows older than 90 days are ignored", () => {

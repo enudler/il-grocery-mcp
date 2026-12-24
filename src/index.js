@@ -650,7 +650,7 @@ export function createServer() {
 
   server.tool(
     "grocery_staples_deals",
-    "Check which items from your saved weekly staples list are currently on sale or have active coupons across all synced Israeli supermarkets. Each deal carries priceHistory: whether the public price is really low (lowest in the last 90 days, and whether the regular price was raised before the promo). History starts at the first sync after an item is saved; with less than 14 recorded days it makes no claim.",
+    "Check which items from your saved weekly staples list are currently on sale or have active coupons across all synced Israeli supermarkets. Each deal carries priceHistory: whether the public price is really low (lowest in the last 90 days), and separately whether the regular price was raised before or during the promo. History starts at the first sync after an item is saved; with less than 14 recorded days it makes no claim.",
     {
       includeClubPromos: z.boolean().default(false),
       includeCoupons: z.boolean().default(false),
