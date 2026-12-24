@@ -127,6 +127,8 @@ Hosted: link a store on the sign-in page, or later through the one-time link a s
 - Tiv Taam / Freshmarket: the `Authorization: Bearer` token from a request on the site, plus your numeric user id for orders and coupons.
 
 Each OAuth sign-in has its own linked stores. Access tokens last 30 days and refresh tokens 90 days; once all of a sign-in's tokens have expired, its saved store logins are deleted. A store session also ends whenever the store expires it; link again then.
+When the Hazi Hinam sign-in has expired, the tools that use it say so and give a one-time link with the steps to renew it; an expired sign-in is never shown as an empty cart or list. To renew: open the link, log in on shop.hazi-hinam.co.il, copy `H_Authentication` again and paste it in the Hazi Hinam tab. `grocery_sync_status` shows the sign-in state and, when the cookie carries an expiry date, that date, with a warning from 14 days before. The server does not renew it.
+
 There is no sign-out tool. To remove saved logins sooner, the server operator deletes them from `oauth.json`.
 
 Local: set `RAMI_LEVY_API_KEY` (and optionally `RAMI_LEVY_ECOM_TOKEN`, `RAMI_LEVY_COOKIE`), or `SHUFERSAL_COOKIE` and `SHUFERSAL_CSRF_TOKEN`, in your AI app's config. Remove them to sign out.
@@ -174,7 +176,7 @@ Risky switch:
 | `grocery_find_deals` | Lists the biggest active promotions and coupons. | No |
 | `grocery_live_search` | Searches a chain's live online catalog for price, stock and product ids. | No |
 | `grocery_sync_prices` | Downloads the latest public price feeds. | Updates the server's price database |
-| `grocery_sync_status` | Shows when each chain was synced, which store, and item counts. | No |
+| `grocery_sync_status` | Shows when each chain was synced, which store, item counts, and the state of a linked Hazi Hinam sign-in. | No |
 | `grocery_staples_list` | Shows your saved weekly list. | No |
 | `grocery_staples_save` | Adds or updates items on your saved list. | Saves to your list on the server |
 | `grocery_staples_remove` | Removes items, or clears your saved list. | Removes from your list on the server |
