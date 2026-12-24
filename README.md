@@ -105,7 +105,7 @@ volumes:
   grocery-data:
 ```
 
-The image is built for amd64 and arm64. It runs as the `node` user, keeps its data in the `/data` volume, and serves plain HTTP on `127.0.0.1:3000`.
+The image is built for amd64 and arm64. It runs as the `node` user, keeps its data in the `/data` volume, and serves plain HTTP on `127.0.0.1:3000`. It has a Docker health check on `/healthz`, every 30 seconds.
 Put an HTTPS reverse proxy in front, set `PUBLIC_URL` to the proxy's address, and set `CLIENT_IP_HEADER` to the header the proxy fills with the caller's address.
 
 On start the server downloads all price feeds if any chain has no data yet, then again every day at `SYNC_HOUR_IL` (Israel time).
