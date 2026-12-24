@@ -462,27 +462,88 @@ function addColumnIfMissing(db, table, col, def) {
   if (!cols.includes(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
 }
 
+const ICE_2026_07 = "https://www.ice.co.il/consumerism/news/article/1119529";
+const SHUFERSAL_TERMS = "https://www.shufersal.co.il/online/he/regu-online";
+const RAMI_LEVY_DELIVERIES = "https://www.rami-levy.co.il/he/orders-and-deliveries";
+const VICTORY_TERMS = "https://www.victoryonline.co.il/terms";
+
+// feeTiers is ascending: the last tier whose `above` the basket strictly exceeds applies.
+// A fee or minimum is verified only with both a source and a checked date; otherwise leave them null.
+function deliveryProfile(name, speedTier, typicalSpeed, feeTiers, extra = {}) {
+  return {
+    name,
+    onlineDelivery: speedTier !== "in_store_only",
+    speedTier,
+    typicalSpeed,
+    feeTiers,
+    feeCheckedAt: null,
+    feeSource: null,
+    minOrder: null,
+    minOrderCheckedAt: null,
+    minOrderSource: null,
+    ...extra,
+  };
+}
+const feeFrom = (feeSource, feeCheckedAt) => ({ feeSource, feeCheckedAt });
+const SAME_DAY = "same_or_next_day";
+
 export const CHAIN_PROFILES = {
-  wolt_market: { name: "Wolt Market", onlineDelivery: true, typicalDeliveryFee: 14, freeDeliveryOver: null, speedTier: "express", typicalSpeed: "20–40 min" },
-  ampm: { name: "AM:PM", onlineDelivery: true, typicalDeliveryFee: 19.9, freeDeliveryOver: null, speedTier: "express", typicalSpeed: "30–60 min" },
-  shufersal: { name: "Shufersal Online", onlineDelivery: true, typicalDeliveryFee: 35.9, freeDeliveryOver: 750, speedTier: "same_or_next_day", typicalSpeed: "Same/next day (2h window)" },
-  rami_levy: { name: "Rami Levy", onlineDelivery: true, typicalDeliveryFee: 35.9, freeDeliveryOver: null, speedTier: "same_or_next_day", typicalSpeed: "Same/next day (2h window)" },
-  carrefour: { name: "Carrefour Israel", onlineDelivery: true, typicalDeliveryFee: 29.9, freeDeliveryOver: 750, speedTier: "same_or_next_day", typicalSpeed: "Same/next day" },
-  tiv_taam: { name: "Tiv Taam", onlineDelivery: true, typicalDeliveryFee: 29.9, freeDeliveryOver: 750, speedTier: "same_or_next_day", typicalSpeed: "Same/next day (incl. Shabbat)" },
-  victory: { name: "Victory Online", onlineDelivery: true, typicalDeliveryFee: 29.9, freeDeliveryOver: null, speedTier: "same_or_next_day", typicalSpeed: "Same/next day" },
-  hazi_hinam: { name: "Hazi Hinam", onlineDelivery: true, typicalDeliveryFee: 29.9, freeDeliveryOver: null, speedTier: "same_or_next_day", typicalSpeed: "Same/next day" },
-  keshet: { name: "Keshet Teamim", onlineDelivery: true, typicalDeliveryFee: 29.9, freeDeliveryOver: null, speedTier: "same_or_next_day", typicalSpeed: "Same/next day" },
-  freshmarket: { name: "Freshmarket", onlineDelivery: true, typicalDeliveryFee: 29.9, freeDeliveryOver: null, speedTier: "same_or_next_day", typicalSpeed: "Same/next day" },
-  machsanei_hashuk: { name: "Machsanei HaShuk", onlineDelivery: true, typicalDeliveryFee: 29.9, freeDeliveryOver: null, speedTier: "same_or_next_day", typicalSpeed: "Same/next day" },
-  yohananof: { name: "Yohananof", onlineDelivery: false, typicalDeliveryFee: 0, freeDeliveryOver: null, speedTier: "in_store_only", typicalSpeed: "In-store only" },
-  osher_ad: { name: "Osher Ad", onlineDelivery: false, typicalDeliveryFee: 0, freeDeliveryOver: null, speedTier: "in_store_only", typicalSpeed: "In-store only" },
+  wolt_market: deliveryProfile("Wolt Market", "express", "20–40 min", [{ fee: 14 }]),
+  ampm: deliveryProfile("AM:PM", "express", "30–60 min", [{ fee: 19.9 }]),
+  shufersal: deliveryProfile("Shufersal Online", SAME_DAY, "Same/next day (2h window)", [{ fee: 35.9 }], feeFrom(SHUFERSAL_TERMS, "2026-12-24")),
+  rami_levy: deliveryProfile("Rami Levy", SAME_DAY, "Same/next day (2h window)", [{ fee: 35.9 }], feeFrom(RAMI_LEVY_DELIVERIES, "2026-12-24")),
+  carrefour: deliveryProfile("Carrefour Israel", SAME_DAY, "Same/next day", [{ fee: 29.9 }], feeFrom(ICE_2026_07, "2026-07")),
+  // The article says the free-over-750 offer is valid until 2027-12-31.
+  tiv_taam: deliveryProfile("Tiv Taam", SAME_DAY, "Same/next day (incl. Shabbat)", [{ fee: 29.9 }, { above: 750, fee: 0 }], feeFrom(ICE_2026_07, "2026-07")),
+  victory: deliveryProfile("Victory Online", SAME_DAY, "Same/next day", [{ fee: 35.9 }], {
+    ...feeFrom(VICTORY_TERMS, "2026-12-24"),
+    minOrder: 250,
+    minOrderCheckedAt: "2026-12-24",
+    minOrderSource: VICTORY_TERMS,
+  }),
+  hazi_hinam: deliveryProfile("Hazi Hinam", SAME_DAY, "Same/next day", [{ fee: 29.9 }]),
+  keshet: deliveryProfile("Keshet Teamim", SAME_DAY, "Same/next day", [{ fee: 29.9 }, { above: 750, fee: 14.9 }], feeFrom(ICE_2026_07, "2026-07")),
+  freshmarket: deliveryProfile("Freshmarket", SAME_DAY, "Same/next day", [{ fee: 29.9 }]),
+  machsanei_hashuk: deliveryProfile("Machsanei HaShuk", SAME_DAY, "Same/next day", [{ fee: 29.9 }]),
+  yohananof: deliveryProfile("Yohananof", "in_store_only", "In-store only", []),
+  osher_ad: deliveryProfile("Osher Ad", "in_store_only", "In-store only", []),
 };
 
+function chainProfile(chain) {
+  return CHAIN_PROFILES[chain] ?? deliveryProfile(chain, SAME_DAY, "Same/next day", [{ fee: 29.9 }]);
+}
+
+/** Delivery fee and minimum order for a basket. A numeric `liveFee` (from a real cart) comes before the published tiers. */
+export function quoteDelivery(chain, basketTotal, { liveFee } = {}) {
+  const p = chainProfile(chain);
+  const isLive = typeof liveFee === "number";
+  let basis = "cart";
+  let fee = liveFee;
+  if (!isLive) {
+    if (!p.onlineDelivery) {
+      basis = "none";
+      fee = 0;
+    } else {
+      basis = p.feeSource && p.feeCheckedAt ? "published" : "unverified";
+      fee = p.feeTiers.findLast((t) => t.above === undefined || basketTotal > t.above).fee;
+    }
+  }
+  const published = basis === "published";
+  return {
+    estimatedDeliveryFee: fee,
+    deliveryFeeBasis: basis,
+    deliveryFeeVerified: isLive || published,
+    deliveryFeeCheckedAt: isLive ? new Date().toISOString().slice(0, 10) : published ? p.feeCheckedAt : null,
+    deliveryFeeSource: published ? p.feeSource : null,
+    minOrder: p.minOrder,
+    minOrderCheckedAt: p.minOrderCheckedAt,
+    minOrderSource: p.minOrderSource,
+    belowMinOrder: !p.onlineDelivery || p.minOrder === null ? null : basketTotal < p.minOrder,
+  };
+}
+
 export function estimateDeliveryFee(chain, basketTotal) {
-  const p = CHAIN_PROFILES[chain];
-  if (!p || !p.onlineDelivery) return 0;
-  if (p.freeDeliveryOver && basketTotal >= p.freeDeliveryOver) return 0;
-  return p.typicalDeliveryFee;
+  return quoteDelivery(chain, basketTotal).estimatedDeliveryFee;
 }
 
 export function initDb(filePath) {
@@ -540,6 +601,23 @@ export function initDb(filePath) {
       updated_at TEXT NOT NULL,
       PRIMARY KEY (user_key, query)
     );
+    CREATE TABLE IF NOT EXISTS price_history (
+      chain TEXT NOT NULL,
+      barcode TEXT NOT NULL,
+      day TEXT NOT NULL,
+      store_id TEXT NOT NULL,
+      regular_price REAL NOT NULL,
+      promo_price REAL,
+      promo_min_qty REAL,
+      PRIMARY KEY (chain, barcode, day)
+    );
+    CREATE TABLE IF NOT EXISTS staple_tracked (
+      query TEXT NOT NULL,
+      chain TEXT NOT NULL,
+      barcode TEXT NOT NULL,
+      last_picked TEXT NOT NULL,
+      PRIMARY KEY (query, chain, barcode)
+    );
   `);
 
   // Safe migrations for existing DBs
@@ -555,6 +633,8 @@ export function initDb(filePath) {
   addColumnIfMissing(db, "sync_meta", "store_name", "TEXT NOT NULL DEFAULT ''");
   addColumnIfMissing(db, "sync_meta", "channel", "TEXT NOT NULL DEFAULT 'in_store'");
   addColumnIfMissing(db, "sync_meta", "price_source", "TEXT NOT NULL DEFAULT 'in_store_fallback'");
+  // 1 only while prices and promos come from the same successful sync (see history.js).
+  addColumnIfMissing(db, "sync_meta", "history_ready", "INTEGER NOT NULL DEFAULT 0");
   db.exec("CREATE INDEX IF NOT EXISTS idx_prices_norm_name ON prices(norm_name)");
 
   // Backfill norm_name on existing rows once or after normalization schema upgrade
@@ -633,7 +713,8 @@ export function upsertChainPrices(
         price_source = excluded.price_source,
         file_name = excluded.file_name,
         item_count = excluded.item_count,
-        synced_at = excluded.synced_at
+        synced_at = excluded.synced_at,
+        history_ready = 0
     `).run(chain, storeId, subChainId, storeName, effChannel, effPriceSource, fileName, count, now);
     db.exec("COMMIT");
     return { chain, storeId, subChainId, storeName, channel: effChannel, priceSource: effPriceSource, fileName, itemCount: count, syncedAt: now };
@@ -689,7 +770,7 @@ export function getSyncStatus(db) {
     .all();
 }
 
-function getPromosForBarcodes(db, barcodes) {
+export function getPromosForBarcodes(db, barcodes) {
   if (!barcodes.length) return new Map();
   const ph = barcodes.map(() => "?").join(",");
   const rows = db.prepare(`SELECT * FROM promos WHERE barcode IN (${ph})`).all(...barcodes);
@@ -1019,6 +1100,7 @@ export function computeBestLineTotal(
               savingsPercent: pct,
               description: desc,
               isCoupon: Boolean(p.isCoupon),
+              clubOnly: Boolean(p.clubOnly),
             };
           }
         }
@@ -1036,6 +1118,7 @@ export function computeBestLineTotal(
         discountedPrice: effDiscPrice,
         clubOnly: Boolean(p.clubOnly),
         isCoupon: Boolean(p.isCoupon),
+        ...(p.minPurchaseAmt > 0 ? { minPurchaseAmt: p.minPurchaseAmt } : {}),
         savings: Math.round((regularTotal - candidate) * 100) / 100,
       };
     }
@@ -1618,6 +1701,78 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
   return filtered.slice(0, limit);
 }
 
+const belowMinLast = (a, b) => Number(a.belowMinOrder === true) - Number(b.belowMinOrder === true);
+const byLanded = (a, b) => belowMinLast(a, b) || a.landedTotal - b.landedTotal || a.total - b.total;
+
+/**
+ * Rank chain entries and pick the cheapest. Coverage comes first; at equal coverage a basket below
+ * a known minimum order ranks after the others. Sorts `chains` and sets their commonItems* fields.
+ */
+export function rankChains(chains, itemRows, itemCount) {
+  const activeChains = chains.filter((c) => c.matched > 0).map((c) => c.chain);
+  // Common items across all active chains, excluding cross-chain sizeMismatch outliers
+  const commonRows = activeChains.length
+    ? itemRows.filter((row) => activeChains.every((c) => row.perChain[c] !== null && !row.perChain[c].sizeMismatch))
+    : [];
+  const commonItemsCount = commonRows.length;
+  for (const c of chains) {
+    c.commonItemsCount = c.matched > 0 ? commonItemsCount : 0;
+    c.commonItemsTotal =
+      commonItemsCount > 0 && c.matched > 0 ? round2(commonRows.reduce((sum, row) => sum + row.perChain[c.chain].lineTotal, 0)) : null;
+    c.commonItemsLandedTotal =
+      c.commonItemsTotal !== null ? round2(c.commonItemsTotal + estimateDeliveryFee(c.chain, c.commonItemsTotal)) : null;
+  }
+  chains.sort((a, b) => b.matched - a.matched || byLanded(a, b));
+
+  const cheapestCommonChain =
+    chains
+      .filter((c) => c.commonItemsLandedTotal !== null)
+      .sort((a, b) => belowMinLast(a, b) || a.commonItemsLandedTotal - b.commonItemsLandedTotal || a.commonItemsTotal - b.commonItemsTotal)[0]?.chain ?? null;
+
+  const bestCoverageChain = chains[0]?.chain ?? null;
+  const maxMatched = chains[0]?.matched ?? 0;
+  const fullCoverageChains = chains.filter((c) => itemCount > 0 && c.matched === itemCount);
+  const topCoverageChains = chains.filter((c) => maxMatched > 0 && c.matched === maxMatched);
+  let cheapestChain = bestCoverageChain;
+  let pickedBy = "landedTotal";
+  const notes = [];
+  if (fullCoverageChains.length >= 2) {
+    cheapestChain = [...fullCoverageChains].sort(byLanded)[0].chain;
+  } else if (topCoverageChains.length >= 2) {
+    cheapestChain = [...topCoverageChains].sort(byLanded)[0].chain;
+  } else if (cheapestCommonChain) {
+    cheapestChain = cheapestCommonChain;
+    pickedBy = "commonItemsLandedTotal";
+    if (cheapestCommonChain !== bestCoverageChain) {
+      notes.push(`No two chains share full basket coverage; ranked by lowest commonItemsLandedTotal across ${commonItemsCount} common items (bestCoverageChain: ${bestCoverageChain}).`);
+    }
+  }
+
+  const winner = chains.find((c) => c.chain === cheapestChain);
+  if (winner) {
+    for (const c of chains) {
+      if (c !== winner && c.belowMinOrder === true && c.matched >= winner.matched && c[pickedBy] < winner[pickedBy]) {
+        notes.push(`${c.chain} was cheaper, but its basket of ₪${c.total} is below its ₪${c.minOrder} minimum order.`);
+      }
+    }
+    if (winner.belowMinOrder === true) {
+      notes.push(`${winner.chain} cannot be ordered as is: its basket of ₪${winner.total} is below its ₪${winner.minOrder} minimum order.`);
+    }
+    if (winner.deliveryFeeBasis === "unverified") {
+      notes.push(`The delivery fee for ${winner.chain} is unverified.`);
+    }
+  }
+
+  return {
+    chains,
+    commonItemsCount,
+    bestCoverageChain,
+    cheapestCommonChain,
+    cheapestChain,
+    cheapestChainNote: notes.length ? notes.join(" ") : null,
+  };
+}
+
 /**
  * Compare a basket across all synced chains.
  * mode: "exact" (match identical barcode when possible) | "cheapest_alternative" (pick cheapest size-comparable item per chain)
@@ -2170,16 +2325,9 @@ export function compareBasket(
     }
   }
 
-  // Compute common-items intersection across all active chains (matched > 0, excluding cross-chain sizeMismatch outliers)
-  const activeChains = chains.filter((c) => totals[c].matched > 0);
-  const commonRows = activeChains.length
-    ? breakdown.filter((row) => activeChains.every((c) => row.perChain[c] !== null && !row.perChain[c].sizeMismatch))
-    : [];
-  const commonItemsCount = commonRows.length;
-
-  const rankedChains = chains
+  const chainEntries = chains
     .map((c) => {
-      const profile = CHAIN_PROFILES[c] ?? { name: c, onlineDelivery: true, typicalDeliveryFee: 29.9, speedTier: "same_or_next_day", typicalSpeed: "Same/next day" };
+      const profile = chainProfile(c);
       const meta = metaByChain[c] ?? {};
       const isSource = sourceCart && sourceCart.chain === c && typeof sourceCart.subtotal === "number";
       const isSourceInStoreOnlyOnline = Boolean(
@@ -2196,16 +2344,8 @@ export function compareBasket(
         }, 0) * 100,
       ) / 100;
       const effectiveTotal = useLiveTotals ? sourceCart.subtotal : totals[c].total;
-      const estimatedDeliveryFee = isSource && typeof sourceCart.deliveryFee === "number" ? sourceCart.deliveryFee : estimateDeliveryFee(c, effectiveTotal);
-      const landedTotal = Math.round((effectiveTotal + estimatedDeliveryFee) * 100) / 100;
-      const commonItemsTotal =
-        commonItemsCount > 0 && totals[c].matched > 0
-          ? Math.round(commonRows.reduce((sum, row) => sum + row.perChain[c].lineTotal, 0) * 100) / 100
-          : null;
-      const commonItemsLandedTotal =
-        commonItemsTotal !== null
-          ? Math.round((commonItemsTotal + estimateDeliveryFee(c, commonItemsTotal)) * 100) / 100
-          : null;
+      const quote = quoteDelivery(c, effectiveTotal, { liveFee: isSource ? sourceCart.deliveryFee : undefined });
+      const landedTotal = round2(effectiveTotal + quote.estimatedDeliveryFee);
       const priceSource = useLiveTotals ? "live_api" : meta.priceSource || "in_store_fallback";
       return {
         chain: c,
@@ -2220,41 +2360,25 @@ export function compareBasket(
         total: effectiveTotal,
         ...(useLiveTotals ? { promoSavings: round2(Math.max(0, totals[c].regularTotal - effectiveTotal)) } : {}),
         ...(isSource ? { sourceLiveTotal: sourceCart.subtotal, feedTotal } : {}),
-        commonItemsCount: totals[c].matched > 0 ? commonItemsCount : 0,
-        commonItemsTotal,
-        commonItemsLandedTotal,
+        commonItemsCount: 0,
+        commonItemsTotal: null,
+        commonItemsLandedTotal: null,
         onlineDelivery: profile.onlineDelivery,
         speedTier: profile.speedTier,
         typicalSpeed: profile.typicalSpeed,
-        estimatedDeliveryFee,
+        ...quote,
         landedTotal,
       };
-    })
-    .sort((a, b) => b.matched - a.matched || a.landedTotal - b.landedTotal || a.total - b.total);
+    });
 
-  const cheapestCommonChain =
-    commonItemsCount > 0
-      ? [...rankedChains]
-          .filter((c) => c.commonItemsLandedTotal !== null)
-          .sort((a, b) => a.commonItemsLandedTotal - b.commonItemsLandedTotal || a.commonItemsTotal - b.commonItemsTotal)[0]?.chain ?? null
-      : null;
-
-  const bestCoverageChain = rankedChains[0]?.chain ?? null;
-  const maxMatched = rankedChains[0]?.matched ?? 0;
-  const fullCoverageChains = rankedChains.filter((c) => items.length > 0 && c.matched === items.length);
-  const topCoverageChains = rankedChains.filter((c) => maxMatched > 0 && c.matched === maxMatched);
-  let cheapestChain = bestCoverageChain;
-  let cheapestChainNote = null;
-  if (fullCoverageChains.length >= 2) {
-    cheapestChain = [...fullCoverageChains].sort((a, b) => a.landedTotal - b.landedTotal || a.total - b.total)[0].chain;
-  } else if (topCoverageChains.length >= 2) {
-    cheapestChain = [...topCoverageChains].sort((a, b) => a.landedTotal - b.landedTotal || a.total - b.total)[0].chain;
-  } else if (cheapestCommonChain) {
-    cheapestChain = cheapestCommonChain;
-    if (cheapestCommonChain !== bestCoverageChain) {
-      cheapestChainNote = `No two chains share full basket coverage; ranked by lowest commonItemsLandedTotal across ${commonItemsCount} common items (bestCoverageChain: ${bestCoverageChain}).`;
-    }
-  }
+  const {
+    chains: rankedChains,
+    commonItemsCount,
+    bestCoverageChain,
+    cheapestCommonChain,
+    cheapestChain,
+    cheapestChainNote,
+  } = rankChains(chainEntries, breakdown, items.length);
 
   // Split-basket analysis: only consider online delivery chains & size/category-compatible pairs
   let splitBasketTip = null;
@@ -2300,7 +2424,10 @@ export function compareBasket(
         }
         if (incompatible) continue;
         if (matched >= bestSingle.matched && pick1.length > 0 && pick2.length > 0) {
-          const splitLanded = Math.round((sum1 + sum2 + estimateDeliveryFee(c1, sum1) + estimateDeliveryFee(c2, sum2)) * 100) / 100;
+          const quote1 = quoteDelivery(c1, round2(sum1));
+          const quote2 = quoteDelivery(c2, round2(sum2));
+          if (quote1.belowMinOrder || quote2.belowMinOrder) continue;
+          const splitLanded = round2(sum1 + sum2 + quote1.estimatedDeliveryFee + quote2.estimatedDeliveryFee);
           const netSavings = Math.round((bestSingle.landedTotal - splitLanded) * 100) / 100;
           if (netSavings >= 25 && (!splitBasketTip || netSavings > splitBasketTip.netSavings)) {
             splitBasketTip = {
@@ -2310,6 +2437,7 @@ export function compareBasket(
               bestSingleLandedTotal: bestSingle.landedTotal,
               netSavings,
               allocation: { [c1]: pick1, [c2]: pick2 },
+              deliveryFees: { [c1]: quote1, [c2]: quote2 },
             };
           }
         }

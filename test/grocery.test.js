@@ -2133,7 +2133,7 @@ test("Selfpoint strict barcode/non-organic matcher, Shufersal slot Israel-time f
 
   // 3. Shufersal delivery fee estimate matches live 35.90
   assert.equal(estimateDeliveryFee("shufersal", 350), 35.9);
-  assert.equal(estimateDeliveryFee("shufersal", 800), 0);
+  assert.equal(estimateDeliveryFee("shufersal", 800), 35.9);
 
   // 4. Selfpoint (Tiv Taam / Freshmarket) delivery slot parser
   const { parseSelfpointDeliverySlot } = await import("../src/selfpoint.js");
