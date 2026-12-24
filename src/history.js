@@ -149,3 +149,88 @@ export async function recordStapleHistory(db, chains, { now = new Date() } = {})
     throw e;
   }
 }
+
+const shekels = (n) => `₪${Number.isInteger(n) ? n : n.toFixed(2)}`;
+const whenBuying = (qty) => (qty > 1 ? ` when buying ${qty}` : "");
+
+/** Is today's public price of one product at one chain really low? Claims nothing without enough history. */
+export function getPriceHistoryVerdict(db, { chain, barcode, now = new Date() }) {
+  const today = israelDay(now);
+  const meta = db
+    .prepare("SELECT store_id AS storeId, synced_at AS syncedAt, history_ready AS ready FROM sync_meta WHERE chain = ?")
+    .get(chain);
+  // Only the current store's rows: another branch's price is not comparable.
+  const rows = db
+    .prepare(
+      `SELECT day, regular_price AS regular, promo_price AS promo, promo_min_qty AS minQty FROM price_history
+       WHERE chain = ? AND barcode = ? AND store_id = ? AND day BETWEEN ? AND ? ORDER BY day`,
+    )
+    .all(chain, barcode, meta?.storeId ?? "", addDays(today, 1 - LOOKBACK), today);
+  const daysRecorded = rows.length;
+  if (daysRecorded < MIN_DAYS) {
+    return {
+      status: "not_enough_history",
+      daysRecorded,
+      note: `Not enough price history yet (${daysRecorded} of ${MIN_DAYS} days needed) to judge this price.`,
+    };
+  }
+  const last = rows[daysRecorded - 1];
+  if (last.day !== today || !meta.ready || israelDay(new Date(meta.syncedAt)) !== today) {
+    return { status: "no_price_today", daysRecorded, note: "No complete price record for today, so this price is not judged." };
+  }
+
+  const effective = (r) => r.promo ?? r.regular;
+  const minQtyOf = (r) => (r.promo === null ? 1 : r.minQty);
+  const lowest = Math.min(...rows.map(effective));
+  const lowestRow = rows.findLast((r) => effective(r) <= lowest + 0.005);
+  const todayPrice = effective(last);
+
+  // Was the regular price raised in the days before the current promo started?
+  let raised; // undefined = no promo today, null = unknown
+  let regularBefore;
+  if (last.promo !== null) {
+    const start = rows[rows.findLastIndex((r) => r.promo === null) + 1].day;
+    const from = addDays(start, -RAISE_WINDOW);
+    const before = rows.filter((r) => r.day >= from && r.day < start);
+    if (before.length) {
+      regularBefore = Math.min(...before.map((r) => r.regular));
+      raised = last.regular > regularBefore + 0.005;
+    } else {
+      raised = null;
+    }
+  }
+  const isLowToday = raised === true ? false : raised === null ? null : todayPrice <= lowest + 0.005;
+
+  const period = daysRecorded === LOOKBACK ? `in ${LOOKBACK} days` : `of ${daysRecorded} recorded days in the last ${LOOKBACK}`;
+  const todayText = `${shekels(todayPrice)}${whenBuying(minQtyOf(last))}`;
+  const lowestText = `${shekels(lowest)}${whenBuying(minQtyOf(lowestRow))}`;
+  let note;
+  if (raised === true) {
+    note = `Not a real low: the regular price went up from ${shekels(regularBefore)} to ${shekels(last.regular)} before this promo.`;
+  } else if (raised === null) {
+    note = `The price before this promo is unknown, so it is not called a low. Lowest ${period}: ${lowestText}.`;
+  } else if (isLowToday) {
+    note = `Today's ${todayText} is the lowest ${period}.`;
+  } else {
+    note = `Not the lowest: ${lowestText} on ${lowestRow.day} was the lowest ${period}; today is ${todayText}.`;
+  }
+
+  return {
+    status: "ok",
+    daysRecorded,
+    since: rows[0].day,
+    lowest90d: lowest,
+    lowestOn: lowestRow.day,
+    todayPrice,
+    todayMinQty: minQtyOf(last),
+    isLowToday,
+    ...(raised === undefined
+      ? {}
+      : {
+          regularRaisedBeforePromo: raised,
+          ...(raised === null ? {} : { regularBefore }),
+          regularNow: last.regular,
+        }),
+    note,
+  };
+}

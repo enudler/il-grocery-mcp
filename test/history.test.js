@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import zlib from "node:zlib";
 import { initDb, upsertChainPrices, upsertChainPromos, upsertUserStaples, removeUserStaples } from "../src/db.js";
 import { syncAll } from "../src/feeds.js";
-import { recordStapleHistory, MAX_QUERIES, MAX_TRACKED } from "../src/history.js";
+import { recordStapleHistory, MAX_QUERIES, MAX_TRACKED, getPriceHistoryVerdict } from "../src/history.js";
 
 const tmpFile = (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "history-"));
@@ -288,4 +288,78 @@ test("a history failure does not fail the sync", async (t) => {
   assert.equal(result.error, undefined);
   assert.equal(result.itemCount, 1);
   assert.match(result.historyError, /price_history/);
+});
+
+/**
+ * A database holding one history row per day, the last one today.
+ * Each entry is [regular, promo?]; the array runs from the oldest day to today.
+ */
+function pastDays(days, { storeId = "413" } = {}) {
+  const db = initDb(":memory:");
+  seedChain(db, "shufersal", [item(MILK, 10)]);
+  addDays(db, days, { storeId });
+  return db;
+}
+const dayBefore = (n) => new Date(NOON.getTime() - n * 86_400_000).toISOString().slice(0, 10);
+function addDays(db, days, { storeId = "413", endsDaysAgo = 0 } = {}) {
+  const insert = db.prepare("INSERT INTO price_history VALUES ('shufersal', ?, ?, ?, ?, ?, ?)");
+  days.forEach(([regular, promoPrice = null], i) => {
+    insert.run(MILK, dayBefore(endsDaysAgo + days.length - 1 - i), storeId, regular, promoPrice, promoPrice === null ? null : 1);
+  });
+}
+const verdict = (db) => getPriceHistoryVerdict(db, { chain: "shufersal", barcode: MILK, now: NOON });
+const repeat = (n, row) => Array.from({ length: n }, () => row);
+
+test("fewer than 14 recorded days claims nothing", () => {
+  for (const n of [0, 13]) {
+    const v = verdict(pastDays(repeat(n, [10])));
+    assert.deepEqual(Object.keys(v).sort(), ["daysRecorded", "note", "status"]);
+    assert.deepEqual([v.status, v.daysRecorded], ["not_enough_history", n]);
+  }
+  assert.equal(verdict(pastDays(repeat(14, [10]))).status, "ok");
+});
+
+test("today is a low only when nothing earlier was cheaper", () => {
+  const low = verdict(pastDays([...repeat(14, [10]), [10, 8]]));
+  assert.deepEqual([low.isLowToday, low.lowest90d, low.todayPrice, low.regularRaisedBeforePromo], [true, 8, 8, false]);
+  assert.match(low.note, /lowest of 15 recorded days in the last 90/);
+
+  const notLow = verdict(pastDays([[10, 7], ...repeat(14, [10]), [10, 8]]));
+  assert.deepEqual([notLow.isLowToday, notLow.lowest90d, notLow.lowestOn], [false, 7, dayBefore(15)]);
+
+  const plain = verdict(pastDays(repeat(90, [10])));
+  assert.equal("regularRaisedBeforePromo" in plain, false);
+  assert.match(plain.note, /lowest in 90 days/);
+});
+
+test("a price raised before the promo is not a low", () => {
+  const v = verdict(pastDays([...repeat(20, [10]), ...repeat(5, [15]), ...repeat(3, [15, 9.5])]));
+  assert.deepEqual([v.regularRaisedBeforePromo, v.isLowToday, v.regularBefore, v.regularNow], [true, false, 10, 15]);
+  assert.match(v.note, /from ₪10 to ₪15/);
+
+  const old = verdict(pastDays([...repeat(10, [10]), ...repeat(31, [15]), [15, 9.5]]));
+  assert.deepEqual([old.regularRaisedBeforePromo, old.isLowToday], [false, true]);
+});
+
+test("a promo through the whole history makes no low claim", () => {
+  const v = verdict(pastDays(repeat(20, [10, 8])));
+  assert.deepEqual([v.status, v.regularRaisedBeforePromo, v.isLowToday], ["ok", null, null]);
+});
+
+test("other stores and rows older than 90 days are ignored", () => {
+  const db = pastDays(repeat(20, [10]));
+  addDays(db, repeat(5, [1]), { endsDaysAgo: 90 });
+  addDays(db, repeat(5, [1]), { endsDaysAgo: 40, storeId: "001" });
+  const v = verdict(db);
+  assert.deepEqual([v.daysRecorded, v.lowest90d], [20, 10]);
+});
+
+test("without a complete record for today there is no verdict", () => {
+  const stale = pastDays([]);
+  addDays(stale, repeat(20, [10]), { endsDaysAgo: 1 });
+  assert.equal(verdict(stale).status, "no_price_today");
+
+  const partial = pastDays(repeat(20, [10]));
+  partial.exec("UPDATE sync_meta SET history_ready = 0");
+  assert.equal(verdict(partial).status, "no_price_today");
 });
