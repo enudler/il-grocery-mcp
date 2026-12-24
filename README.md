@@ -183,7 +183,7 @@ Risky switch:
 | `grocery_staples_deals` | Shows which saved items are on sale or have a coupon. | No |
 | `grocery_get_cart` | Shows your online cart. | No (on Rami Levy it re-sends the saved cart to the store to price it) |
 | `grocery_compare_cart` | Prices your live cart at the other chains. | No (same Rami Levy note) |
-| `grocery_fill_cart` | Adds a list to your online cart (`merge`, or `replace` to empty it first) and returns the checkout link. | Changes your cart; off unless `GROCERY_ALLOW_WRITES=true` |
+| `grocery_fill_cart` | Adds a list to your online cart (`merge`, or `replace` to empty it first, once the items are looked up; the old cart stays if none are found) and returns the checkout link. | Changes your cart; off unless `GROCERY_ALLOW_WRITES=true` |
 | `grocery_update_cart_item` | Sets an item's quantity (0 removes it). | Changes your cart; off unless `GROCERY_ALLOW_WRITES=true` |
 | `grocery_remove_from_cart` | Removes items from your cart. | Changes your cart; off unless `GROCERY_ALLOW_WRITES=true` |
 | `grocery_clear_cart` | Empties your cart. | Empties your cart; off unless `GROCERY_ALLOW_WRITES=true` |

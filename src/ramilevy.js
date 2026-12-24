@@ -55,7 +55,8 @@ function getAuthHeaders(requireAuth = true, override = null) {
   };
 }
 
-async function rlRequest(url, { method = "GET", body, requireAuth = true, override = null } = {}) {
+// `strict` (grocery_fill_cart): a 2xx reply that is not JSON throws instead of reading as an empty answer.
+async function rlRequest(url, { method = "GET", body, requireAuth = true, override = null, strict = false } = {}) {
   const res = await fetch(url, {
     method,
     signal: AbortSignal.timeout(TIMEOUT_MS),
@@ -75,6 +76,7 @@ async function rlRequest(url, { method = "GET", body, requireAuth = true, overri
     }
     throw new Error(`Rami Levy API HTTP ${res.status}: ${json?.message ?? text.slice(0, 120)}`);
   }
+  if (strict && (json === null || typeof json !== "object")) throw new Error("Rami Levy sent an unexpected reply.");
   return json;
 }
 
@@ -231,7 +233,12 @@ export function filterAndRankRamiLevyLiveItems(query, items = []) {
   return pool.map((s) => s.it);
 }
 
-export async function searchRamiLevyCatalog(query, { store, limit = 15, customer = null } = {}) {
+export async function searchRamiLevyCatalog(query, { store, limit = 15, customer = null, strict = false } = {}) {
+  // The extra lookups below are best effort, except under `strict`, where no failure may read as "not found".
+  const bestEffort = (e) => {
+    if (strict) throw e;
+    return null;
+  };
   const resolvedCustomer = !store && !customer ? await getCachedRamiLevyCustomer() : customer;
   const { storeId, storeSource } = resolveRamiLevyStore({ paramStore: store, customer: resolvedCustomer });
   const q = String(query ?? "").trim();
@@ -239,6 +246,7 @@ export async function searchRamiLevyCatalog(query, { store, limit = 15, customer
     method: "POST",
     requireAuth: false,
     body: { q, store: storeId, aggs: 1 },
+    strict,
   });
   let rawItems = res?.data ?? [];
   // Direct numeric internal product ID lookup fallback (e.g. "359120")
@@ -247,7 +255,8 @@ export async function searchRamiLevyCatalog(query, { store, limit = 15, customer
       method: "POST",
       requireAuth: false,
       body: { ids: q, type: "id", store: storeId },
-    }).catch(() => null);
+      strict,
+    }).catch(bestEffort);
     if (Array.isArray(byId?.data) && byId.data.length) rawItems = byId.data;
   }
   let mapped = filterAndRankRamiLevyLiveItems(q, rawItems.map((it) => mapCatalogItem(it, storeId)));
@@ -260,7 +269,8 @@ export async function searchRamiLevyCatalog(query, { store, limit = 15, customer
         method: "POST",
         requireAuth: false,
         body: { q: qTokens.join(" "), store: storeId, aggs: 1 },
-      }).catch(() => null);
+        strict,
+      }).catch(bestEffort);
       if (Array.isArray(retryRes?.data) && retryRes.data.length) {
         mapped = filterAndRankRamiLevyLiveItems(q, retryRes.data.map((it) => mapCatalogItem(it, storeId)));
       }
@@ -302,12 +312,13 @@ export async function resolveRamiLevyBarcodes(items, store = "331", { lookup = s
   return items;
 }
 
-export async function loadRamiLevyCustomer() {
+export async function loadRamiLevyCustomer({ strict = false } = {}) {
   const customerId = getCustomerIdFromSession();
   if (!customerId) throw authError("Rami Levy cart is not connected for this session.");
   const res = await rlRequest(`${API_URL}/v2/site/clubs/customer/${encodeURIComponent(customerId)}`, {
     method: "GET",
     requireAuth: true,
+    strict,
   });
   return res?.data ?? res;
 }
