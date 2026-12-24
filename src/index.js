@@ -83,6 +83,14 @@ const getCartForChain = (chain, store) => {
   return sp.getSelfpointCart(chain);
 };
 
+const MAX_COMPARE_LINES = 200; // same as grocery_compare_basket
+
+// The Shufersal cart has `entries` with `totalPrice`; the other carts have `items` with `finalPrice`.
+const cartLines = (chain, cart) =>
+  chain === "shufersal"
+    ? (cart?.entries ?? []).map((e) => ({ barcode: e.barcode, name: e.name, quantity: e.quantity, price: e.price, finalPrice: e.totalPrice }))
+    : cart?.items ?? [];
+
 const keptNote = (mode, added) => (mode === "replace" && !added.length ? { note: "Nothing could be added, so your old cart was kept." } : {});
 
 /**
@@ -1046,23 +1054,33 @@ export function createServer() {
       const db = getDb();
       if (!getSyncStatus(db).length) return "No price data synced yet. Call grocery_sync_prices first.";
       const cart = await getCartForChain(chain, store);
-      const rawItems = cart?.items ?? [];
-      const basketItems = rawItems
-        .filter((it) => it && (it.barcode || it.name))
-        .slice(0, 60)
-        .map((it) => {
-          const bc = String(it.barcode ?? "").trim();
-          const hasValidBarcode = /^\d{7,14}$/.test(bc);
-          return {
-            query: hasValidBarcode ? bc : String(it.name),
-            name: String(it.name ?? ""),
-            quantity: Number(it.quantity) > 0 ? Number(it.quantity) : 1,
-          };
-        });
+      const allLines = cartLines(chain, cart);
+      const lines = allLines.filter((it) => it && (it.barcode || it.name)).slice(0, MAX_COMPARE_LINES);
+      const itemsLeftOut = allLines.length - lines.length;
+      const basketItems = lines.map((it) => {
+        const bc = String(it.barcode ?? "").trim();
+        const hasValidBarcode = /^\d{7,14}$/.test(bc);
+        return {
+          query: hasValidBarcode ? bc : String(it.name),
+          name: String(it.name ?? ""),
+          quantity: Number(it.quantity) > 0 ? Number(it.quantity) : 1,
+        };
+      });
       if (!basketItems.length) return { sourceChain: chain, error: "Your cart is currently empty." };
-      const sourceSubtotal = cart.subtotal ?? cart.totalPrice ?? cart.price ?? null;
+      // The cart's own subtotal covers every line, so with lines left out it is summed from the compared ones.
+      let subtotal = cart.subtotal ?? cart.totalPrice ?? cart.price ?? null;
+      if (itemsLeftOut) {
+        const costs = lines.map((it, i) => it.finalPrice ?? it.lineTotal ?? (typeof it.price === "number" ? it.price * basketItems[i].quantity : null));
+        subtotal = costs.every((c) => typeof c === "number") ? Math.round(costs.reduce((sum, c) => sum + c, 0) * 100) / 100 : null;
+      }
+      // Zero means the cart showed no prices.
+      const sourceSubtotal = subtotal > 0 ? subtotal : null;
       const sourceDeliveryFee = cart.deliveryFee ?? null;
-      const sourceTotalWithDelivery = cart.totalWithDelivery ?? null;
+      let sourceTotalWithDelivery = sourceSubtotal === null ? null : cart.totalWithDelivery ?? null;
+      if (itemsLeftOut) {
+        sourceTotalWithDelivery =
+          sourceSubtotal !== null && typeof sourceDeliveryFee === "number" ? Math.round((sourceSubtotal + sourceDeliveryFee) * 100) / 100 : null;
+      }
       let comparison = compareBasket(db, basketItems, {
         mode,
         deliveryOnly,
@@ -1081,7 +1099,7 @@ export function createServer() {
                 subtotal: sourceSubtotal,
                 deliveryFee: sourceDeliveryFee,
                 totalWithDelivery: sourceTotalWithDelivery,
-                items: rawItems.filter((it) => it && (it.barcode || it.name)).slice(0, 60),
+                items: lines,
               }
             : null,
       });
@@ -1095,6 +1113,12 @@ export function createServer() {
         sourceTotalWithDelivery,
         itemCount: basketItems.length,
         barcodesResolved: basketItems.filter((it) => /^\d{7,14}$/.test(it.query)).length,
+        ...(itemsLeftOut
+          ? {
+              itemsLeftOut,
+              note: `${itemsLeftOut} cart lines were left out of every chain's total, including ${chain}'s (at most ${MAX_COMPARE_LINES} lines are compared).`,
+            }
+          : {}),
         comparison,
       };
     }),
