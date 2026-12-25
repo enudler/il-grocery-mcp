@@ -8,8 +8,12 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
-import { DATA_DIR } from "../src/db.js";
-import { createConnectLink, handleOAuthRequest, lookupAccessToken, rateLimited } from "../src/oauth.js";
+
+// A data folder of its own: the registration flood below fills the client table, and test files run at the same time.
+process.env.GROCERY_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "grocery-auth-"));
+
+const { DATA_DIR } = await import("../src/db.js");
+const { createConnectLink, handleOAuthRequest, lookupAccessToken, rateLimited } = await import("../src/oauth.js");
 
 test("tests never touch the real data folder", () => {
   assert.ok(DATA_DIR.startsWith(os.tmpdir()) || DATA_DIR.startsWith("/tmp") || DATA_DIR.startsWith("/var/folders"), DATA_DIR);

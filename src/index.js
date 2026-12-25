@@ -28,6 +28,7 @@ import {
   isUniversalBarcode,
   normalizeUnit,
 } from "./db.js";
+import { priceFreshness } from "./freshness.js";
 import { ALL_CHAINS, syncAll } from "./feeds.js";
 import { getPriceHistoryVerdict } from "./history.js";
 import * as rl from "./ramilevy.js";
@@ -497,7 +498,8 @@ export function createServer() {
     wrap(({ query, chain, limit, includeClubPromos, includeCoupons }) => {
       const db = getDb();
       if (!getSyncStatus(db).length) return "No price data synced yet. Call grocery_sync_prices first.";
-      return searchProducts(db, query, { chain, limit, includeClubPromos, includeCoupons });
+      const results = searchProducts(db, query, { chain, limit, includeClubPromos, includeCoupons });
+      return { ...priceFreshness(db, results.flatMap((r) => Object.keys(r.prices))), results };
     }),
   );
 
@@ -526,10 +528,27 @@ export function createServer() {
       const db = getDb();
       if (!getSyncStatus(db).length) return "No price data synced yet. Call grocery_sync_prices first.";
       let comp = compareBasket(db, items, { mode, deliveryOnly, channel, allowInStoreFallback, includeClubPromos, includeCoupons, compact });
+      // Read before the first await: a sync that finishes during a live lookup must not re-date these prices.
+      const status = getSyncStatus(db);
       if (includeLiveRamiLevy) {
         comp = await mergeLiveRamiLevyIntoComparison(db, items, comp, { store });
       }
-      return verifyStock ? applyVerifyStockToComparison(comp) : comp;
+      if (verifyStock) comp = await applyVerifyStockToComparison(comp);
+
+      let chains = comp.chains.map((c) => c.chain);
+      const live = [];
+      const synced = {};
+      if (includeLiveRamiLevy) {
+        if (comp.chains.some((c) => c.chain === "rami_levy" && c.matched > 0)) live.push("rami_levy");
+        else chains = chains.filter((c) => c !== "rami_levy");
+        // The split tip is not recomputed after the live merge, so it still rests on synced Rami Levy prices.
+        const tip = comp.splitBasketTip;
+        const tipUsesRamiLevy = tip && [...tip.chains, tip.bestSingleChain].includes("rami_levy");
+        if (tipUsesRamiLevy && status.some((s) => s.chain === "rami_levy")) {
+          synced["rami_levy (splitBasketTip)"] = "rami_levy";
+        }
+      }
+      return { ...priceFreshness(db, chains, { live, synced, status }), ...comp };
     }),
   );
 
@@ -565,6 +584,8 @@ export function createServer() {
 
       const exact = compareBasket(db, list, { mode: "exact", deliveryOnly: true, channel, allowInStoreFallback, includeClubPromos, includeCoupons });
       const smart = compareBasket(db, list, { mode: "cheapest_alternative", deliveryOnly: true, channel, allowInStoreFallback, includeClubPromos, includeCoupons });
+      // Read before the first await: a sync that finishes during a slot or branch lookup must not re-date these prices.
+      const status = getSyncStatus(db);
 
       const bestExact = exact.chains[0] ?? null;
       const bestSmart = smart.chains[0] ?? null;
@@ -617,7 +638,15 @@ export function createServer() {
       const sameMatchExactSmart = bestExact && bestSmart && bestExact.matched === bestSmart.matched;
       const sameMatchExpress = fastestExpress && bestSmart && fastestExpress.matched === bestSmart.matched;
 
+      const shownChains = [recommended, bestExact, bestSmart, fastestExpress, ...smart.chains.slice(0, 6)]
+        .filter(Boolean)
+        .map((c) => c.chain)
+        .concat(smart.splitBasketTip?.chains ?? [])
+        // The note can name a chain that is ranked too low to be among the ones above.
+        .concat(smart.chains.map((c) => c.chain).filter((id) => smart.cheapestChainNote?.includes(id)));
+
       return {
+        ...priceFreshness(db, shownChains, { status }),
         priority,
         itemCount: list.length,
         recommended: recommended
