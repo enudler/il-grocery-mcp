@@ -29,6 +29,8 @@ Unofficial. Not affiliated with any supermarket chain.
 
 Carrefour, Keshet and AM:PM shops sit behind anti-bot protection, so they have feed prices only. Delivery fees in comparisons are dated estimates, not quotes, and some are marked unverified; most minimum orders are unknown; a live cart fee comes first. Delivery speeds are typical values.
 
+**How the cheapest chain is chosen.** Only chains that found at least 80% as many items as the best one are compared (when two or more found everything, only those), on the items they all carry. Different products are compared on a size-adjusted price (500 g at ₪8 counts as ₪16 per kg), and an item with an unknown pack size is left out rather than guessed. `total` stays the amount you pay, and each item shows its `packSize`. If fewer than half of the basket can be compared, `cheapestChain` is `null` and `cheapestChainNote` says why.
+
 Example prompts:
 - "What's the cheapest online supermarket for: milk 3%, cottage 5%, 12 eggs, tomatoes?"
 - "Which of my staples are on sale this week?"
