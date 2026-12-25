@@ -654,6 +654,9 @@ export function initDb(filePath) {
   addColumnIfMissing(db, "sync_meta", "price_source", "TEXT NOT NULL DEFAULT 'in_store_fallback'");
   // 1 only while prices and promos come from the same successful sync (see history.js).
   addColumnIfMissing(db, "sync_meta", "history_ready", "INTEGER NOT NULL DEFAULT 0");
+  addColumnIfMissing(db, "sync_meta", "promo_status", "TEXT NOT NULL DEFAULT ''"); // '' unknown, 'ok', 'failed'
+  addColumnIfMissing(db, "sync_meta", "promo_synced_at", "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(db, "sync_meta", "promo_store_id", "TEXT NOT NULL DEFAULT ''");
   db.exec("CREATE INDEX IF NOT EXISTS idx_prices_norm_name ON prices(norm_name)");
 
   // Backfill norm_name on existing rows once or after normalization schema upgrade
@@ -685,6 +688,7 @@ export function initDb(filePath) {
 export function upsertChainPrices(
   db,
   { chain, storeId, subChainId = "", storeName = "", channel, priceSource, fileName, items },
+  promoResult,
 ) {
   const validItems = (items ?? []).filter((it) => it && it.barcode && it.name && it.price > 0 && !isDummyPromoSku(it));
   if (!validItems.length) {
@@ -721,9 +725,14 @@ export function upsertChainPrices(
       );
       count++;
     }
+    // Promotions from an earlier sync are never left on new prices.
+    db.prepare("DELETE FROM promos WHERE chain = ?").run(chain);
+    const promoStatus = promoResult?.status ?? "";
+    const promoCount = promoStatus === "ok" ? insertPromos(db, chain, promoResult.promos) : 0;
     db.prepare(`
-      INSERT INTO sync_meta (chain, store_id, sub_chain_id, store_name, channel, price_source, file_name, item_count, promo_count, synced_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+      INSERT INTO sync_meta (chain, store_id, sub_chain_id, store_name, channel, price_source, file_name, item_count, promo_count, synced_at,
+        promo_status, promo_synced_at, promo_store_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(chain) DO UPDATE SET
         store_id = excluded.store_id,
         sub_chain_id = excluded.sub_chain_id,
@@ -732,51 +741,62 @@ export function upsertChainPrices(
         price_source = excluded.price_source,
         file_name = excluded.file_name,
         item_count = excluded.item_count,
+        promo_count = excluded.promo_count,
         synced_at = excluded.synced_at,
+        promo_status = excluded.promo_status,
+        promo_synced_at = CASE WHEN excluded.promo_synced_at = '' THEN sync_meta.promo_synced_at ELSE excluded.promo_synced_at END,
+        promo_store_id = excluded.promo_store_id,
         history_ready = 0
-    `).run(chain, storeId, subChainId, storeName, effChannel, effPriceSource, fileName, count, now);
+    `).run(chain, storeId, subChainId, storeName, effChannel, effPriceSource, fileName, count, promoCount, now,
+      promoStatus, promoStatus === "ok" ? now : "", promoStatus === "ok" ? promoResult.storeId || "" : "");
     db.exec("COMMIT");
-    return { chain, storeId, subChainId, storeName, channel: effChannel, priceSource: effPriceSource, fileName, itemCount: count, syncedAt: now };
+    return { chain, storeId, subChainId, storeName, channel: effChannel, priceSource: effPriceSource, fileName, itemCount: count, promoCount, syncedAt: now };
   } catch (e) {
     db.exec("ROLLBACK");
     throw e;
   }
 }
 
+/** Insert rows inside the caller's transaction. */
+function insertPromos(db, chain, promos) {
+  const stmt = db.prepare(`
+    INSERT OR REPLACE INTO promos
+      (chain, barcode, promo_id, description, min_qty, discounted_price, discounted_price_per_mida, discount_rate, reward_type, club_only, is_coupon, min_purchase_amt, end_date, start_at, days, day_hours, max_qty, redemption_limit)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  let count = 0;
+  for (const p of promos) {
+    if (!p.barcode || !p.promoId || !p.description) continue;
+    stmt.run(
+      chain,
+      p.barcode,
+      p.promoId,
+      p.description,
+      Number(p.minQty) > 0 ? Number(p.minQty) : 1,
+      Number(p.discountedPrice) || 0,
+      Number(p.discountedPricePerMida) || 0,
+      Number(p.discountRate) || 0,
+      Number(p.rewardType) || 0,
+      p.clubOnly ? 1 : 0,
+      p.isCoupon ? 1 : 0,
+      Number(p.minPurchaseAmt) || 0,
+      p.endDate || "",
+      p.startAt || "",
+      p.days || "",
+      p.dayHours || "",
+      Number(p.maxQty) > 0 ? Number(p.maxQty) : 0,
+      Number(p.redemptionLimit) > 0 ? Number(p.redemptionLimit) : 0,
+    );
+    count++;
+  }
+  return count;
+}
+
 export function upsertChainPromos(db, { chain, promos }) {
   db.exec("BEGIN");
   try {
     db.prepare("DELETE FROM promos WHERE chain = ?").run(chain);
-    const stmt = db.prepare(`
-      INSERT OR REPLACE INTO promos
-        (chain, barcode, promo_id, description, min_qty, discounted_price, discounted_price_per_mida, discount_rate, reward_type, club_only, is_coupon, min_purchase_amt, end_date, start_at, days, day_hours, max_qty, redemption_limit)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    let count = 0;
-    for (const p of promos) {
-      if (!p.barcode || !p.promoId || !p.description) continue;
-      stmt.run(
-        chain,
-        p.barcode,
-        p.promoId,
-        p.description,
-        Number(p.minQty) > 0 ? Number(p.minQty) : 1,
-        Number(p.discountedPrice) || 0,
-        Number(p.discountedPricePerMida) || 0,
-        Number(p.discountRate) || 0,
-        Number(p.rewardType) || 0,
-        p.clubOnly ? 1 : 0,
-        p.isCoupon ? 1 : 0,
-        Number(p.minPurchaseAmt) || 0,
-        p.endDate || "",
-        p.startAt || "",
-        p.days || "",
-        p.dayHours || "",
-        Number(p.maxQty) > 0 ? Number(p.maxQty) : 0,
-        Number(p.redemptionLimit) > 0 ? Number(p.redemptionLimit) : 0,
-      );
-      count++;
-    }
+    const count = insertPromos(db, chain, promos);
     db.prepare("UPDATE sync_meta SET promo_count = ? WHERE chain = ?").run(count, chain);
     db.exec("COMMIT");
     return count;
@@ -789,15 +809,21 @@ export function upsertChainPromos(db, { chain, promos }) {
 export function getSyncStatus(db) {
   return db
     .prepare(
-      "SELECT chain, store_id AS storeId, sub_chain_id AS subChainId, store_name AS storeName, channel, price_source AS priceSource, file_name AS fileName, item_count AS itemCount, promo_count AS promoCount, synced_at AS syncedAt FROM sync_meta ORDER BY chain",
+      "SELECT chain, store_id AS storeId, sub_chain_id AS subChainId, store_name AS storeName, channel, price_source AS priceSource, file_name AS fileName, item_count AS itemCount, promo_count AS promoCount, synced_at AS syncedAt, promo_status AS promoStatus, promo_synced_at AS promoSyncedAt, promo_store_id AS promoStoreId FROM sync_meta ORDER BY chain",
     )
     .all();
 }
 
+/** Label a promotion that came from another branch's file than the prices. */
+const otherBranch = (r) =>
+  r.promo_store_id && r.promo_store_id !== r.store_id ? { otherBranchStoreId: r.promo_store_id } : {};
+
 export function getPromosForBarcodes(db, barcodes) {
   if (!barcodes.length) return new Map();
   const ph = barcodes.map(() => "?").join(",");
-  const rows = db.prepare(`SELECT * FROM promos WHERE barcode IN (${ph})`).all(...barcodes);
+  const rows = db
+    .prepare(`SELECT pr.*, m.store_id, m.promo_store_id FROM promos pr LEFT JOIN sync_meta m ON m.chain = pr.chain WHERE pr.barcode IN (${ph})`)
+    .all(...barcodes);
   const map = new Map();
   for (const r of rows) {
     const key = `${r.chain}:${r.barcode}`;
@@ -819,6 +845,7 @@ export function getPromosForBarcodes(db, barcodes) {
       dayHours: r.day_hours,
       maxQty: r.max_qty,
       redemptionLimit: r.redemption_limit,
+      ...otherBranch(r),
     });
   }
   return map;
@@ -1130,6 +1157,7 @@ export function computeBestLineTotal(
               description: desc,
               isCoupon: Boolean(p.isCoupon),
               clubOnly: Boolean(p.clubOnly),
+              ...(p.otherBranchStoreId ? { otherBranchStoreId: p.otherBranchStoreId } : {}),
             };
           }
         }
@@ -1156,6 +1184,7 @@ export function computeBestLineTotal(
         ...(p.minPurchaseAmt > 0 ? { minPurchaseAmt: p.minPurchaseAmt } : {}),
         savings: Math.round((regularTotal - candidate) * 100) / 100,
         ...(promoQty < qty ? { limitQty: promoQty } : {}),
+        ...(p.otherBranchStoreId ? { otherBranchStoreId: p.otherBranchStoreId } : {}),
       };
     }
   }
@@ -2651,9 +2680,10 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
     SELECT pr.chain, pr.barcode, pr.description, pr.min_qty, pr.discounted_price, pr.discounted_price_per_mida,
            pr.discount_rate, pr.reward_type, pr.club_only, pr.is_coupon, pr.min_purchase_amt, pr.end_date,
            pr.start_at, pr.days, pr.day_hours, pr.max_qty, pr.redemption_limit,
-           p.name, p.price, p.unit_price, p.unit_measure
+           p.name, p.price, p.unit_price, p.unit_measure, m.store_id, m.promo_store_id
     FROM promos pr
     JOIN prices p ON p.chain = pr.chain AND p.barcode = pr.barcode
+    LEFT JOIN sync_meta m ON m.chain = pr.chain
     ${where.length ? "WHERE " + where.join(" AND ") : ""}
     ORDER BY pr.is_coupon DESC, pr.discount_rate DESC, (CASE WHEN pr.min_qty <= 1 AND pr.discounted_price > 0 THEN (p.price - pr.discounted_price) / p.price ELSE 0 END) DESC
     LIMIT 2000
@@ -2703,6 +2733,7 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
       clubOnly: Boolean(r.club_only),
       minPurchaseAmt: r.min_purchase_amt || 0,
       endDate: r.end_date,
+      ...otherBranch(r),
     });
   }
   scored.sort((a, b) => b.discountPercent - a.discountPercent || b.savings - a.savings);

@@ -1,5 +1,5 @@
 import zlib from "node:zlib";
-import { getDb, upsertChainPrices, upsertChainPromos, isPromoExpired, isDummyPromoSku } from "./db.js";
+import { getDb, upsertChainPrices, isPromoExpired, isDummyPromoSku } from "./db.js";
 import { recordStapleHistoryShared } from "./history.js";
 
 const FETCH_TIMEOUT_MS = 30_000;
@@ -405,11 +405,32 @@ async function fetchChecked(url, opts = {}) {
   return res;
 }
 
-/** Flag promos taken from another branch's file: they are shown, but never written to price history. */
-function markPromoStore(promos, fileName, storeId) {
-  const fileStore = extractStoreIdFromFileName(fileName);
-  return Object.assign(promos, { otherStore: Boolean(fileStore && fileStore !== storeId) });
+/** A complete <Promotions> container whose content, if any, is <Promotion> elements. */
+function isReadablePromoXml(xml) {
+  const body = xml.match(/<Promotions(?:\s[^>]*)?>([\s\S]*)<\/Promotions>/i)?.[1];
+  if (body === undefined) return /<Promotions(?:\s[^>]*)?\/>/i.test(xml);
+  return /<Promotion>[\s\S]*<\/Promotion>/i.test(body) || !body.replace(/<!--[\s\S]*?-->/g, "").trim();
 }
+
+/**
+ * The promotions half of a sync. `load` returns `{ fileName, buf }`, or null when no file is listed.
+ * It never throws: a promotions error must not fail the price sync.
+ */
+async function loadPromos(priceStoreId, load) {
+  try {
+    const file = await load();
+    if (!file) throw new Error("No PromoFull file listed");
+    if (!file.buf.length) throw new Error("Empty PromoFull download");
+    const xml = decodeXmlBuffer(file.buf);
+    if (!isReadablePromoXml(xml)) throw new Error("Unreadable PromoFull file");
+    const storeId = extractStoreIdFromFileName(file.fileName) || extractStoreIdFromXml(xml) || priceStoreId;
+    return { status: "ok", promos: parsePromoXml(xml), storeId };
+  } catch (e) {
+    return { status: "failed", error: String(e?.message ?? e) };
+  }
+}
+
+const downloadBuffer = async (url) => Buffer.from(await (await fetchChecked(url)).arrayBuffer());
 
 const emptyCatalog = () => ({ stores: new Map(), eilatStores: new Set(), onlineStores: [] });
 
@@ -445,13 +466,14 @@ export async function fetchShufersal(storeId = "413") {
 }
 
 export async function fetchShufersalPromos(storeId = "413") {
-  const listUrl = `https://prices.shufersal.co.il/FileObject/UpdateCategory?catID=4&storeId=${encodeURIComponent(storeId)}`;
-  const html = await (await fetchChecked(listUrl)).text();
-  const match = html.match(/https:\/\/[^"'\s<>]+PromoFull[^"'\s<>]+/i);
-  if (!match) return null;
-  const fileUrl = match[0].replace(/&amp;/g, "&");
-  const buf = Buffer.from(await (await fetchChecked(fileUrl)).arrayBuffer());
-  return parsePromoXml(decodeXmlBuffer(buf));
+  return loadPromos(normalizeStoreId(storeId), async () => {
+    const listUrl = `https://prices.shufersal.co.il/FileObject/UpdateCategory?catID=4&storeId=${encodeURIComponent(storeId)}`;
+    const html = await (await fetchChecked(listUrl)).text();
+    const match = html.match(/https:\/\/[^"'\s<>]+PromoFull[^"'\s<>]+/i);
+    if (!match) return null;
+    const fileUrl = match[0].replace(/&amp;/g, "&");
+    return { fileName: new URL(fileUrl).pathname.split("/").pop(), buf: await downloadBuffer(fileUrl) };
+  });
 }
 
 /** Carrefour Israel (default store 002) */
@@ -489,12 +511,13 @@ export async function fetchCarrefour(storeId) {
 }
 
 export async function fetchCarrefourPromos(storeId) {
-  const { html, datePath } = await getCarrefourPortal();
-  const all = [...html.matchAll(/PromoFull\d+-\d+-\d+-\d+-\d+\.gz/g)].map((m) => m[0]);
-  const fileName = pickStoreFile(all, storeId ? [storeId] : CARREFOUR_ONLINE_STORES, { chain: "carrefour", onlineStoreIds: CARREFOUR_ONLINE_STORES });
-  if (!fileName) return null;
-  const buf = Buffer.from(await (await fetchChecked(`https://prices.carrefour.co.il/${datePath}/${fileName}`)).arrayBuffer());
-  return markPromoStore(parsePromoXml(decodeXmlBuffer(buf)), fileName, normalizeStoreId(storeId));
+  return loadPromos(normalizeStoreId(storeId), async () => {
+    const { html, datePath } = await getCarrefourPortal();
+    const all = [...html.matchAll(/PromoFull\d+-\d+-\d+-\d+-\d+\.gz/g)].map((m) => m[0]);
+    const fileName = pickStoreFile(all, storeId ? [storeId] : CARREFOUR_ONLINE_STORES, { chain: "carrefour", onlineStoreIds: CARREFOUR_ONLINE_STORES });
+    if (!fileName) return null;
+    return { fileName, buf: await downloadBuffer(`https://prices.carrefour.co.il/${datePath}/${fileName}`) };
+  });
 }
 
 /** Generic CerberusFTP fetcher for publishedprices.co.il chains */
@@ -603,15 +626,15 @@ async function fetchCerberusChain(chain, storeId) {
   if (!priceFile || !items.length) throw new Error(`No non-empty PriceFull file found for ${chain} store ${sid}`);
   const priceData = buildPriceData({ chain, fileName: priceFile, xml: priceXml, fallbackStoreId: padded, catalog, isOnlineFeed, items });
 
-  let promoFiles = await listFiles(`PromoFull${cfg.chainCode}-${priceData.storeId}`, /^PromoFull.*\.gz$/i);
-  if (!promoFiles.length) promoFiles = await listFiles(`-${priceData.storeId}-`, /^PromoFull.*\.gz$/i);
-  if (!promoFiles.length) promoFiles = await listFiles("PromoFull", /^PromoFull.*\.gz$/i);
-  const promoFile = pickStoreFile(promoFiles, priceData.storeId, { chain, eilatStores: catalog.eilatStores });
-  const promos = promoFile
-    ? markPromoStore(parsePromoXml(decodeXmlBuffer(await downloadFile(promoFile))), promoFile, priceData.storeId)
-    : [];
+  const promoResult = await loadPromos(priceData.storeId, async () => {
+    let promoFiles = await listFiles(`PromoFull${cfg.chainCode}-${priceData.storeId}`, /^PromoFull.*\.gz$/i);
+    if (!promoFiles.length) promoFiles = await listFiles(`-${priceData.storeId}-`, /^PromoFull.*\.gz$/i);
+    if (!promoFiles.length) promoFiles = await listFiles("PromoFull", /^PromoFull.*\.gz$/i);
+    const fileName = pickStoreFile(promoFiles, priceData.storeId, { chain, eilatStores: catalog.eilatStores });
+    return fileName ? { fileName, buf: await downloadFile(fileName) } : null;
+  });
 
-  return { priceData, promos };
+  return { priceData, promoResult };
 }
 
 async function fetchHaziHinam(storeId = "103") {
@@ -650,13 +673,11 @@ async function fetchHaziHinam(storeId = "103") {
   const fileName = priceUrl.split("/").pop() ?? "PriceFull.gz";
   const priceData = buildPriceData({ chain: "hazi_hinam", fileName, xml: priceXml, fallbackStoreId: padded, catalog, isOnlineFeed, defaultOnlineName: "חצי חינם אונליין" });
 
-  const { url: promoUrl } = pickLink("PromoFull", priceData.storeId);
-  let promos = [];
-  if (promoUrl) {
-    const prRes = await fetch(promoUrl, { headers: { "User-Agent": UA }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-    if (prRes.ok) promos = markPromoStore(parsePromoXml(decodeXmlBuffer(Buffer.from(await prRes.arrayBuffer()))), promoUrl, priceData.storeId);
-  }
-  return { priceData, promos };
+  const promoResult = await loadPromos(priceData.storeId, async () => {
+    const { url } = pickLink("PromoFull", priceData.storeId);
+    return url ? { fileName: url.split("/").pop(), buf: await downloadBuffer(url) } : null;
+  });
+  return { priceData, promoResult };
 }
 
 async function fetchWoltMarket(storeId = "001") {
@@ -684,13 +705,11 @@ async function fetchWoltMarket(storeId = "001") {
   const fileName = priceRel.split("/").pop() ?? "PriceFull.gz";
   const priceData = buildPriceData({ chain: "wolt_market", fileName, xml: priceXml, fallbackStoreId: padded, isOnlineFeed: true, defaultOnlineName: "Wolt Market Online" });
 
-  const promoRel = pick("PromoFull", priceData.storeId);
-  let promos = [];
-  if (promoRel) {
-    const prRes = await fetch(new URL(promoRel, base).toString(), { headers: { "User-Agent": UA }, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-    if (prRes.ok) promos = markPromoStore(parsePromoXml(decodeXmlBuffer(Buffer.from(await prRes.arrayBuffer()))), promoRel, priceData.storeId);
-  }
-  return { priceData, promos };
+  const promoResult = await loadPromos(priceData.storeId, async () => {
+    const rel = pick("PromoFull", priceData.storeId);
+    return rel ? { fileName: rel.split("/").pop(), buf: await downloadBuffer(new URL(rel, base).toString()) } : null;
+  });
+  return { priceData, promoResult };
 }
 
 async function fetchChainFeed(chain, storeId) {
@@ -700,25 +719,23 @@ async function fetchChainFeed(chain, storeId) {
   if (chain === "shufersal") {
     const sid = storeId ?? "413";
     const priceData = await fetchShufersal(sid);
-    const promos = await fetchShufersalPromos(priceData.storeId || sid).catch(() => null);
-    return { priceData, promos };
+    return { priceData, promoResult: await fetchShufersalPromos(priceData.storeId || sid) };
   }
   if (chain === "carrefour") {
     const priceData = await fetchCarrefour(storeId);
-    const promos = await fetchCarrefourPromos(priceData.storeId || storeId).catch(() => null);
-    return { priceData, promos };
+    return { priceData, promoResult: await fetchCarrefourPromos(priceData.storeId || storeId) };
   }
   throw new Error(`Unknown chain: ${chain}`);
 }
 
 async function syncChain(chain, storeId, db) {
   try {
-    const { priceData, promos } = await fetchChainFeed(chain, storeId);
-    const meta = upsertChainPrices(db, priceData);
-    const promoCount = promos && promos.length ? upsertChainPromos(db, { chain, promos }) : promos === null ? null : 0;
+    const { priceData, promoResult } = await fetchChainFeed(chain, storeId);
+    const meta = upsertChainPrices(db, priceData, promoResult);
+    const ok = promoResult.status === "ok";
     // No await since the price upsert: prices and promos are both from this sync.
-    if (promoCount > 0 && !promos.otherStore) db.prepare("UPDATE sync_meta SET history_ready = 1 WHERE chain = ?").run(chain);
-    return { ...meta, promoCount };
+    if (ok && promoResult.storeId === priceData.storeId) db.prepare("UPDATE sync_meta SET history_ready = 1 WHERE chain = ?").run(chain);
+    return { ...meta, promoCount: ok ? meta.promoCount : null, promoStatus: promoResult.status, ...(ok ? {} : { promoError: promoResult.error }) };
   } catch (e) {
     return { chain, error: String(e?.message ?? e) };
   }
