@@ -46,6 +46,20 @@ export function isPromoExpired(endDate, now = new Date()) {
   return normalized < getIsraelDateTimeIso(now);
 }
 
+/** Started, not ended, and allowed on this weekday and hour (Israel time). */
+export function isPromoActive(promo, now = new Date()) {
+  if (isPromoExpired(promo.endDate, now)) return false;
+  const israelNow = getIsraelDateTimeIso(now);
+  if (promo.startAt && promo.startAt > israelNow) return false;
+  if (!promo.days) return true;
+  const weekday = new Date(`${israelNow.slice(0, 10)}T00:00:00Z`).getUTCDay();
+  if (!promo.days.includes(String(weekday))) return false;
+  if (!promo.dayHours) return true;
+  const [from, to] = promo.dayHours.split("-");
+  const time = israelNow.slice(11);
+  return time >= from && time <= (to.endsWith(":00") ? `${to.slice(0, 5)}:59` : to);
+}
+
 const RESTRICTED_PROMO_RE =
   /עובדים|לעובדי|הנחת\s+עובד|פיצוי|קופון\s+מנוהל|מצטרפים|הטבת\s+ביטוח|ביטוח\s+רמי|מתנה\s*לבחירה/;
 
@@ -628,6 +642,11 @@ export function initDb(filePath) {
   addColumnIfMissing(db, "promos", "club_only", "INTEGER NOT NULL DEFAULT 0");
   addColumnIfMissing(db, "promos", "is_coupon", "INTEGER NOT NULL DEFAULT 0");
   addColumnIfMissing(db, "promos", "min_purchase_amt", "REAL NOT NULL DEFAULT 0");
+  addColumnIfMissing(db, "promos", "start_at", "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(db, "promos", "days", "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(db, "promos", "day_hours", "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(db, "promos", "max_qty", "REAL NOT NULL DEFAULT 0");
+  addColumnIfMissing(db, "promos", "redemption_limit", "REAL NOT NULL DEFAULT 0");
   addColumnIfMissing(db, "sync_meta", "promo_count", "INTEGER NOT NULL DEFAULT 0");
   addColumnIfMissing(db, "sync_meta", "sub_chain_id", "TEXT NOT NULL DEFAULT ''");
   addColumnIfMissing(db, "sync_meta", "store_name", "TEXT NOT NULL DEFAULT ''");
@@ -730,8 +749,8 @@ export function upsertChainPromos(db, { chain, promos }) {
     db.prepare("DELETE FROM promos WHERE chain = ?").run(chain);
     const stmt = db.prepare(`
       INSERT OR REPLACE INTO promos
-        (chain, barcode, promo_id, description, min_qty, discounted_price, discounted_price_per_mida, discount_rate, reward_type, club_only, is_coupon, min_purchase_amt, end_date)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (chain, barcode, promo_id, description, min_qty, discounted_price, discounted_price_per_mida, discount_rate, reward_type, club_only, is_coupon, min_purchase_amt, end_date, start_at, days, day_hours, max_qty, redemption_limit)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     let count = 0;
     for (const p of promos) {
@@ -750,6 +769,11 @@ export function upsertChainPromos(db, { chain, promos }) {
         p.isCoupon ? 1 : 0,
         Number(p.minPurchaseAmt) || 0,
         p.endDate || "",
+        p.startAt || "",
+        p.days || "",
+        p.dayHours || "",
+        Number(p.maxQty) > 0 ? Number(p.maxQty) : 0,
+        Number(p.redemptionLimit) > 0 ? Number(p.redemptionLimit) : 0,
       );
       count++;
     }
@@ -790,6 +814,11 @@ export function getPromosForBarcodes(db, barcodes) {
       isCoupon: Boolean(r.is_coupon),
       minPurchaseAmt: r.min_purchase_amt,
       endDate: r.end_date,
+      startAt: r.start_at,
+      days: r.days,
+      dayHours: r.day_hours,
+      maxQty: r.max_qty,
+      redemptionLimit: r.redemption_limit,
     });
   }
   return map;
@@ -1075,7 +1104,7 @@ export function computeBestLineTotal(
   };
 
   for (const p of promos) {
-    if (isPromoExpired(p.endDate, now)) continue;
+    if (!isPromoActive(p, now)) continue;
     if (isRestrictedPromo(p)) continue;
     if (p.clubOnly && !includeClub) continue;
     if (p.isCoupon && !includeCoupons) continue;
@@ -1108,7 +1137,13 @@ export function computeBestLineTotal(
       continue;
     }
 
-    const candidate = evalPromoAtQty(effPromo, qty, regularTotal);
+    // MaxQty counts units; RedemptionLimit counts redemptions (a weighted item's nominal MinQty counts as 1 unit).
+    const caps = [];
+    if (effPromo.maxQty > 0) caps.push(Math.max(effPromo.maxQty, minQty));
+    if (effPromo.redemptionLimit > 0) caps.push(effPromo.redemptionLimit * (minQty >= 1 ? minQty : 1));
+    const promoQty = caps.length ? Math.min(qty, ...caps) : qty;
+    let candidate = evalPromoAtQty(effPromo, promoQty, Math.round(unitPrice * promoQty * 100) / 100);
+    if (candidate !== null && promoQty < qty) candidate = Math.round((candidate + unitPrice * (qty - promoQty)) * 100) / 100;
     if (candidate !== null && candidate > 0 && candidate < bestTotal) {
       bestTotal = candidate;
       const effDiscPrice = minQty <= 1 ? Math.round((candidate / qty) * 100) / 100 : p.discountedPrice;
@@ -1120,6 +1155,7 @@ export function computeBestLineTotal(
         isCoupon: Boolean(p.isCoupon),
         ...(p.minPurchaseAmt > 0 ? { minPurchaseAmt: p.minPurchaseAmt } : {}),
         savings: Math.round((regularTotal - candidate) * 100) / 100,
+        ...(promoQty < qty ? { limitQty: promoQty } : {}),
       };
     }
   }
@@ -1610,7 +1646,7 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
       const canonicalUp = computeCanonicalUnitPrice(r.price, consensus, rowIsWeighted, normUnit.unitPrice);
       const allPromos = (promoMap.get(`${r.chain}:${r.barcode}`) ?? [])
         .map((p) => normalizePromo(p, { price: r.price, consensus, rowIsWeighted }))
-        .filter((p) => !isPromoExpired(p.endDate, now) && !isRestrictedPromo(p));
+        .filter((p) => isPromoActive(p, now) && !isRestrictedPromo(p));
       // Suppress no-op threshold-gift promos (e.g. Shufersal 4334943 where discountRate=0 and discountedPrice >= price)
       const visiblePromos = allPromos.filter((p) => {
         if (!includeClubPromos && p.clubOnly) return false;
@@ -2597,6 +2633,10 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
     where.push("pr.chain = ?");
     params.push(chain);
   }
+  const now = new Date();
+  // Keep future sales from filling the LIMIT below.
+  where.push("(pr.start_at = '' OR pr.start_at <= ?)");
+  params.push(getIsraelDateTimeIso(now));
   if (couponsOnly) where.push("pr.is_coupon = 1");
   if (!includeClubPromos) where.push("pr.club_only = 0");
   const norm = normalizeText(query);
@@ -2610,6 +2650,7 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
   const sql = `
     SELECT pr.chain, pr.barcode, pr.description, pr.min_qty, pr.discounted_price, pr.discounted_price_per_mida,
            pr.discount_rate, pr.reward_type, pr.club_only, pr.is_coupon, pr.min_purchase_amt, pr.end_date,
+           pr.start_at, pr.days, pr.day_hours, pr.max_qty, pr.redemption_limit,
            p.name, p.price, p.unit_price, p.unit_measure
     FROM promos pr
     JOIN prices p ON p.chain = pr.chain AND p.barcode = pr.barcode
@@ -2618,7 +2659,6 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
     LIMIT 2000
   `;
   const rows = db.prepare(sql).all(...params);
-  const now = new Date();
   const scored = [];
   for (const r of rows) {
     const qty = r.min_qty > 0 ? r.min_qty : 1;
@@ -2633,8 +2673,13 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
       isCoupon: Boolean(r.is_coupon),
       minPurchaseAmt: 0,
       endDate: r.end_date,
+      startAt: r.start_at,
+      days: r.days,
+      dayHours: r.day_hours,
+      maxQty: r.max_qty,
+      redemptionLimit: r.redemption_limit,
     };
-    if (isPromoExpired(r.end_date, now) || isRestrictedPromo(promoObj)) continue;
+    if (!isPromoActive(promoObj, now) || isRestrictedPromo(promoObj)) continue;
     const calc = computeBestLineTotal(
       r.price,
       qty,

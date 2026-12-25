@@ -271,10 +271,43 @@ export function parsePriceXml(xml) {
   return items;
 }
 
+const pad2 = (n) => String(n).padStart(2, "0");
+const parseHour = (raw) => {
+  const m = String(raw).trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?$/);
+  return m && m[1] < 24 && m[2] < 60 ? `${pad2(m[1])}:${m[2]}:${m[3] ?? "00"}` : "";
+};
+
+/** `YYYY-MM-DD` and the time, if any, from an ISO or DD/MM/YYYY date; null when unrecognised. */
+function parseDateTime(raw) {
+  const s = String(raw).trim();
+  const iso = s.match(/^(\d{4}-\d{2}-\d{2})(?:[T ](\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?))?/);
+  if (iso) return { date: iso[1], time: iso[2] ? parseHour(iso[2]) : "" };
+  const dmy = s.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  return dmy ? { date: `${dmy[3]}-${dmy[2]}-${dmy[1]}`, time: "" } : null;
+}
+
+/** Feed days are 1 (Sunday) to 7 (Saturday); stored as 0-6. Null when unrecognised. */
+function parseDays(raw) {
+  if (!raw) return "";
+  if (!/^[1-7](?:[\s,;|]*[1-7])*$/.test(raw)) return null;
+  return [...new Set(raw.match(/[1-7]/g).map((d) => d - 1))].sort().join("");
+}
+
+const limitValue = (raw) => {
+  const n = Number(raw);
+  return n > 0 && Number.isFinite(n) ? n : 0;
+};
+
 /** Parse standard Israeli PromoFull XML (supports both <PromotionItem> and <Item>). */
 export function parsePromoXml(xml, now = new Date()) {
   const promos = [];
   const promoRe = /<Promotion>([\s\S]*?)<\/Promotion>/gi;
+  const warned = new Set();
+  const warnOnce = (field, raw) => {
+    if (warned.has(field)) return;
+    warned.add(field);
+    console.error(`Unrecognised promotion ${field} "${raw}": the restriction is not applied`);
+  };
   for (const m of xml.matchAll(promoRe)) {
     const block = m[1];
     const headerBlock = block
@@ -282,7 +315,20 @@ export function parsePromoXml(xml, now = new Date()) {
       .replace(/<Items>[\s\S]*?<\/Items>/gi, "");
     const promoId = tagVal(headerBlock, "PromotionID") || tagVal(headerBlock, "PromotionId");
     const description = tagVal(headerBlock, "PromotionDescription");
-    const endDate = tagVal(headerBlock, "PromotionEndDateTime") || tagVal(headerBlock, "PromotionEndDate");
+    let endDate = tagVal(headerBlock, "PromotionEndDateTime") || tagVal(headerBlock, "PromotionEndDate");
+    const startRaw = tagVal(headerBlock, "PromotionStartDateTime") || tagVal(headerBlock, "PromotionStartDate");
+    const startHour = parseHour(tagVal(headerBlock, "PromotionStartHour"));
+    const endHour = parseHour(tagVal(headerBlock, "PromotionEndHour"));
+    const end = parseDateTime(endDate);
+    if (end && !end.time && endHour) endDate = `${end.date}T${endHour}`;
+    const start = parseDateTime(startRaw);
+    if (startRaw && !start) warnOnce("start date", startRaw);
+    const startAt = start ? `${start.date}T${startHour || start.time || "00:00:00"}` : "";
+    const rawDays = tagVal(headerBlock, "PromotionDays");
+    const days = parseDays(rawDays);
+    if (days === null) warnOnce("days", rawDays);
+    // With weekdays, the hours are a window repeated on each of them (see test/fixtures/promos/README.md).
+    const dayHours = days && (startHour || endHour) ? `${startHour || "00:00:00"}-${endHour || "23:59:59"}` : "";
     if (isPromoExpired(endDate, now)) continue;
     if (/משלוח\s*חינם|דמי\s*משלוח|הנח(?:ה|ת)\s*ב?משלוח/.test(description)) continue;
     const isCoupon = tagVal(headerBlock, "AdditionalIsCoupon") === "1" || /קופון/.test(description) ? 1 : 0;
@@ -338,6 +384,11 @@ export function parsePromoXml(xml, now = new Date()) {
         isCoupon,
         minPurchaseAmt,
         endDate,
+        startAt,
+        days: days ?? "",
+        dayHours,
+        maxQty: limitValue(tagVal(ib, "MaxQty") || tagVal(headerBlock, "MaxQty")),
+        redemptionLimit: limitValue(tagVal(ib, "RedemptionLimit") || tagVal(headerBlock, "RedemptionLimit")),
       });
     }
   }
