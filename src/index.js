@@ -343,6 +343,7 @@ async function mergeLiveRamiLevyIntoComparison(db, items, comparison, { store } 
             baseKind: bcMatch.baseKind,
             baseSize: bcMatch.baseSize,
             unitMeasure: bcMatch.unitMeasure,
+            sizeAssumed: bcMatch.sizeAssumed,
             unitPrice:
               (bcMatch.baseKind === "weight" || bcMatch.baseKind === "volume") && bcMatch.baseSize > 0
                 ? round2((hit.price / bcMatch.baseSize) * 100)
@@ -359,6 +360,7 @@ async function mergeLiveRamiLevyIntoComparison(db, items, comparison, { store } 
         unitMeasure: norm.unitMeasure,
         baseKind: norm.baseKind,
         baseSize: norm.baseSize,
+        ...(norm.sizeAssumed ? { sizeAssumed: true } : {}),
         weighted: Boolean(bcMatch?.isWeighted),
         exactBarcodeMatch: Boolean(isUniversalBarcode(req.query) && hit.barcode === String(req.query).trim()),
         regularTotal: lineTotal,
@@ -407,6 +409,8 @@ async function mergeLiveRamiLevyIntoComparison(db, items, comparison, { store } 
   Object.assign(comparison, ranking);
   delete comparison.cheapestChainNote;
   if (cheapestChainNote) comparison.cheapestChainNote = cheapestChainNote;
+  if (!comparison.cheapestCommonChain) delete comparison.cheapestCommonChain;
+  if (!comparison.cheapestChain) delete comparison.splitBasketTip;
   return comparison;
 }
 
@@ -451,6 +455,9 @@ export function annotationsForTool(name) {
   }
   return { readOnlyHint: true, destructiveHint: false, idempotentHint: true };
 }
+
+const CHEAPEST_RULES =
+  " `cheapestChain` can be null: then do not name a cheapest store, give the reason in `cheapestChainNote`. Show pack sizes; `total` is the amount paid.";
 
 const BUILD_SHA = process.env.BUILD_SHA || "dev";
 const STARTED_AT = new Date().toISOString();
@@ -505,7 +512,7 @@ export function createServer() {
 
   server.tool(
     "grocery_compare_basket",
-    `Compare a full shopping list across all ${ALL_CHAINS.length} synced Israeli supermarkets. Includes landed cost (basket + estimated delivery fee), common-items totals, stock-up promo tips, split-basket savings alert, exact vs cheapest_alternative mode, promos, coupons, and unit prices. Tell the user the date each delivery fee was checked, say when a fee is unverified, and warn when the basket is below a chain's minimum order.`,
+    `Compare a full shopping list across all ${ALL_CHAINS.length} synced Israeli supermarkets. Includes landed cost (basket + estimated delivery fee), common-items totals, stock-up promo tips, split-basket savings alert, exact vs cheapest_alternative mode, promos, coupons, and unit prices. Tell the user the date each delivery fee was checked, say when a fee is unverified, and warn when the basket is below a chain's minimum order.` + CHEAPEST_RULES,
     {
       items: z.array(
         z.object({
@@ -555,7 +562,7 @@ export function createServer() {
   // ---- Flagship "Pay Less & Get Quickly" Planner ----
   server.tool(
     "grocery_plan_shop",
-    "All-in-one shopping planner optimized for paying less and getting groceries quickly. Compares all Israeli delivery supermarkets (including express Wolt Market 20-40 min & AM:PM), computes landed cost (basket + delivery fee), exact vs private-label swap savings, stock-up promo tips, split-basket savings, and live delivery slots/branches. Tell the user the date each delivery fee was checked, say when a fee is unverified, and warn when the basket is below a chain's minimum order.",
+    "All-in-one shopping planner optimized for paying less and getting groceries quickly. Compares all Israeli delivery supermarkets (including express Wolt Market 20-40 min & AM:PM), computes landed cost (basket + delivery fee), exact vs private-label swap savings, stock-up promo tips, split-basket savings, and live delivery slots/branches. Tell the user the date each delivery fee was checked, say when a fee is unverified, and warn when the basket is below a chain's minimum order." + CHEAPEST_RULES,
     {
       items: z
         .array(
@@ -587,8 +594,10 @@ export function createServer() {
       // Read before the first await: a sync that finishes during a slot or branch lookup must not re-date these prices.
       const status = getSyncStatus(db);
 
-      const bestExact = exact.chains[0] ?? null;
-      const bestSmart = smart.chains[0] ?? null;
+      // The first chain has the best coverage, but it is not necessarily the cheapest one.
+      const cheapestEntry = (comp) => comp.chains.find((c) => c.chain === comp.cheapestChain) ?? null;
+      const bestExact = cheapestEntry(exact);
+      const bestSmart = cheapestEntry(smart);
       const expressChains = smart.chains.filter((c) => c.speedTier === "express" && c.matched >= Math.ceil(list.length * 0.6));
       const fastestExpress = expressChains.find((c) => c.belowMinOrder !== true) ?? expressChains[0] ?? null;
 
@@ -617,13 +626,17 @@ export function createServer() {
         city ? sp.findSelfpointBranches("freshmarket", city).catch(() => null) : null,
       ]);
 
+      // Size-adjusted landed difference; null when the two were not compared.
+      const expressPremium =
+        fastestExpress?.comparedLandedTotal != null && bestSmart
+          ? Math.round((fastestExpress.comparedLandedTotal - bestSmart.comparedLandedTotal) * 100) / 100
+          : null;
       let recommended = bestSmart;
       let recommendationReason = "Lowest total landed cost (basket + delivery) with smart swaps & active promos.";
       if (priority === "fastest" && fastestExpress) {
         recommended = fastestExpress;
         recommendationReason = `Fastest express delivery (${fastestExpress.typicalSpeed}).`;
-      } else if (priority === "balanced" && fastestExpress && bestSmart) {
-        const expressPremium = Math.round((fastestExpress.landedTotal - bestSmart.landedTotal) * 100) / 100;
+      } else if (priority === "balanced" && expressPremium !== null) {
         if (fastestExpress.belowMinOrder !== true && expressPremium <= 20 && fastestExpress.matched >= bestSmart.matched) {
           recommended = fastestExpress;
           recommendationReason = `Express delivery (${fastestExpress.typicalSpeed}) is only ₪${expressPremium} more than the cheapest supermarket.`;
@@ -678,7 +691,7 @@ export function createServer() {
                 landedTotal: fastestExpress.landedTotal,
                 ...feeStatus(fastestExpress),
                 typicalSpeed: fastestExpress.typicalSpeed,
-                premiumVsCheapest: sameMatchExpress ? Math.round((fastestExpress.landedTotal - bestSmart.landedTotal) * 100) / 100 : null,
+                premiumVsCheapest: sameMatchExpress ? expressPremium : null,
               }
             : null,
         },
@@ -741,7 +754,7 @@ export function createServer() {
 
   server.tool(
     "grocery_staples_deals",
-    "Check which items from your saved weekly staples list are currently on sale or have active coupons across all synced Israeli supermarkets. Each deal carries priceHistory: whether the public price is really low (lowest in the last 90 days), and separately whether the regular price was raised before or during the promo. History starts at the first sync after an item is saved; with less than 14 recorded days it makes no claim.",
+    "Check which items from your saved weekly staples list are currently on sale or have active coupons across all synced Israeli supermarkets. Each deal carries priceHistory: whether the public price is really low (lowest in the last 90 days), and separately whether the regular price was raised before or during the promo. History starts at the first sync after an item is saved; with less than 14 recorded days it makes no claim." + CHEAPEST_RULES,
     {
       includeClubPromos: z.boolean().default(false),
       includeCoupons: z.boolean().default(false),
@@ -761,6 +774,7 @@ export function createServer() {
               chain,
               product: info.name,
               price: info.price,
+              packSize: info.packSize,
               lineTotal: info.lineTotal,
               ...(info.appliedPromo ? { appliedPromo: info.appliedPromo } : {}),
               ...(info.stockUpTip ? { stockUpTip: info.stockUpTip } : {}),
@@ -1066,7 +1080,7 @@ export function createServer() {
 
   server.tool(
     "grocery_compare_cart",
-    `Fetch your current live online cart from Rami Levy, Shufersal, Hazi Hinam, Tiv Taam, or Freshmarket and compare every item (barcode-first, with cleaned text fallback) across online Israeli supermarkets.`,
+    `Fetch your current live online cart from Rami Levy, Shufersal, Hazi Hinam, Tiv Taam, or Freshmarket and compare every item (barcode-first, with cleaned text fallback) across online Israeli supermarkets.` + CHEAPEST_RULES,
     {
       chain: z.enum(["shufersal", "rami_levy", "hazi_hinam", "tiv_taam", "freshmarket"]).describe("Supermarket chain whose live cart to compare"),
       store: z.string().optional().describe("Optional Rami Levy store ID override (defaults to your account's assigned store)"),
@@ -1253,7 +1267,7 @@ export function createServer() {
 
   server.tool(
     "grocery_deals_for_last_order",
-    `Fetch your latest (or specified) supermarket order, extract all products you bought, and compare the entire basket across all ${ALL_CHAINS.length} Israeli supermarkets today — highlighting cheapest store, active promos, coupons, and cheaper swaps.`,
+    `Fetch your latest (or specified) supermarket order, extract all products you bought, and compare the entire basket across all ${ALL_CHAINS.length} Israeli supermarkets today — highlighting cheapest store, active promos, coupons, and cheaper swaps.` + CHEAPEST_RULES,
     {
       chain: z.enum(["shufersal", "rami_levy", "tiv_taam", "freshmarket"]).describe("Supermarket chain to pull your past order from"),
       orderId: z.string().optional().describe("Optional specific orderId; defaults to your most recent order"),

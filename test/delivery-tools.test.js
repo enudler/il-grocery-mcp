@@ -51,3 +51,100 @@ test("plan_shop and staples_deals say why a cheaper chain was passed over", asyn
   assert.equal(deals.cheapestDeliveryChain, "shufersal");
   assert.match(deals.cheapestChainNote, passedOver);
 });
+
+test("tools answer without a cheapest chain, and the live merge re-ranks cleanly", async (t) => {
+  const { getDb, upsertChainPrices } = await import("../src/db.js");
+  const { createServer } = await import("../src/index.js");
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+
+  // Rami Levy's catalog search answers with `live`, keyed by the query; `null` means the lookup fails.
+  let live = null;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (!live || url !== "https://www.rami-levy.co.il/api/catalog") throw new Error("no network in tests");
+    const { q } = JSON.parse(init.body);
+    const p = live[q];
+    const data = p ? [{ id: p.id, barcode: String(7290000002000 + p.id), name: p.name, price: { price: p.price }, available_in: [331], prop: { status: 2 } }] : [];
+    return new Response(JSON.stringify({ data }));
+  };
+  t.after(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  const db = getDb();
+  db.exec("DELETE FROM prices; DELETE FROM sync_meta");
+  const names = ["קפה בשקית", "שמן בבקבוק", "רוטב עגבניות"];
+  const seed = (chain, first, sizes, prices) =>
+    upsertChainPrices(db, {
+      chain,
+      storeId: "1",
+      channel: "online",
+      fileName: "test.xml",
+      items: names.map((name, i) => ({ barcode: String(7290000003000 + first + i), name: `${name} ${sizes[i]}`.trim(), price: prices[i] })),
+    });
+
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "t", version: "0" });
+  await Promise.all([createServer().connect(a), client.connect(b)]);
+  t.after(() => client.close());
+  const call = async (name, args) => {
+    const res = await client.callTool({ name, arguments: args });
+    assert.equal(res.isError, undefined, res.content[0].text);
+    return JSON.parse(res.content[0].text);
+  };
+  const items = names.map((query) => ({ query, quantity: 1 }));
+
+  // No sizes at all and different barcodes: nothing can be compared. wolt_market is an express chain.
+  seed("shufersal", 10, ["", "", ""], [10, 10, 10]);
+  seed("wolt_market", 20, ["", "", ""], [11, 11, 11]);
+  for (const priority of ["balanced", "cheapest"]) {
+    const plan = await call("grocery_plan_shop", { items, priority });
+    assert.equal(plan.recommended, null, priority);
+    assert.equal(plan.savingsSummary.bestWithSwaps, null);
+    assert.equal(plan.savingsSummary.bestExactSingle, null);
+    assert.equal(plan.savingsSummary.swapSavings, null);
+    assert.equal(plan.savingsSummary.fastestExpress.premiumVsCheapest, null);
+    assert.equal(plan.stockUpTips, undefined);
+    assert.match(plan.cheapestChainNote, /No cheapest chain/);
+  }
+  const fast = await call("grocery_plan_shop", { items, priority: "fastest" });
+  assert.equal(fast.recommended.chain, "wolt_market");
+  assert.match(fast.recommended.reason, /^Fastest express delivery/);
+
+  await call("grocery_staples_save", { items });
+  const deals = await call("grocery_staples_deals", {});
+  assert.equal(deals.cheapestDeliveryChain, null);
+  assert.match(deals.cheapestChainNote, /No cheapest chain/);
+
+  // Live merge: synced prices give a winner and a split tip; the live sizes are unknown.
+  db.exec("DELETE FROM prices; DELETE FROM sync_meta");
+  const kg = ["1000 גרם", "1000 גרם", "1000 גרם"];
+  seed("rami_levy", 30, kg, [1, 100, 1]);
+  seed("shufersal", 40, kg, [100, 1, 100]);
+  const args = { items, includeLiveRamiLevy: true, store: "331" };
+  assert.ok((await call("grocery_compare_basket", { items })).splitBasketTip);
+
+  live = Object.fromEntries(names.map((name, i) => [name, { id: i + 1, name, price: 5 }]));
+  const unknown = await call("grocery_compare_basket", args);
+  assert.equal(unknown.cheapestChain, null);
+  assert.equal(unknown.cheapestCommonChain, undefined);
+  assert.equal(unknown.splitBasketTip, undefined);
+  for (const row of unknown.items) {
+    assert.equal(row.perChain.rami_levy.packSize, "unknown");
+    assert.equal(row.perChain.shufersal.packSize, "1 kg");
+    assert.equal(row.perChain.shufersal.sizeAdjustedLineTotal, undefined);
+  }
+
+  live = Object.fromEntries(names.map((name, i) => [name, { id: i + 1, name: `${name} 500 גרם`, price: 5 }]));
+  const sized = await call("grocery_compare_basket", args);
+  assert.equal(sized.items[0].perChain.rami_levy.packSize, "500 g");
+  assert.equal(sized.items[0].perChain.rami_levy.sizeAdjustedLineTotal, 10);
+  assert.equal(sized.items[0].sizeUnknown, undefined);
+
+  // Every lookup fails: Rami Levy has nothing, so it is not the winner.
+  live = null;
+  const failed = await call("grocery_compare_basket", args);
+  assert.equal(failed.chains.find((c) => c.chain === "rami_levy").matched, 0);
+  assert.equal(failed.cheapestChain, "shufersal");
+});
