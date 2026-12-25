@@ -28,7 +28,7 @@ import {
   isUniversalBarcode,
   normalizeUnit,
 } from "./db.js";
-import { priceFreshness } from "./freshness.js";
+import { priceFreshness, promoNotes } from "./freshness.js";
 import { ALL_CHAINS, syncAll } from "./feeds.js";
 import { getPriceHistoryVerdict } from "./history.js";
 import * as rl from "./ramilevy.js";
@@ -772,6 +772,7 @@ export function createServer() {
       }
       deals.sort((a, b) => (b.appliedPromo?.savings ?? 0) - (a.appliedPromo?.savings ?? 0));
       return {
+        ...promoNotes(getSyncStatus(db), comp.chains.map((c) => c.chain)),
         stapleCount: staples.length,
         cheapestDeliveryChain: comp.cheapestChain,
         ...(comp.cheapestChainNote ? { cheapestChainNote: comp.cheapestChainNote } : {}),
@@ -798,7 +799,9 @@ export function createServer() {
       const db = getDb();
       if (!getSyncStatus(db).length) return "No price data synced yet. Call grocery_sync_prices first.";
       const res = findCheaperAlternatives(db, query, { chain, quantity, includeClubPromos, includeCoupons, limit });
-      if (!verifyStock || !res.alternatives.length) return res;
+      const status = getSyncStatus(db);
+      const notes = promoNotes(status, chain ? [chain] : status.map((s) => s.chain));
+      if (!verifyStock || !res.alternatives.length) return { ...notes, ...res };
       const { verifier, signInNote } = stockVerifier();
       const { verified, filteredOutOfStock } = await verifyCandidatesStock(res.alternatives, {
         maxCheck: 3,
@@ -806,6 +809,7 @@ export function createServer() {
         verifier,
       });
       return {
+        ...notes,
         ...res,
         ...signInNote(),
         alternatives: verified,
@@ -827,7 +831,12 @@ export function createServer() {
     wrap(({ query, chain, couponsOnly, includeClubPromos, limit }) => {
       const db = getDb();
       if (!getSyncStatus(db).length) return "No price data synced yet. Call grocery_sync_prices first.";
-      return findDeals(db, { query, chain, couponsOnly, includeClubPromos, limit });
+      const status = getSyncStatus(db);
+      // A failed chain has no deals, so the chains come from the filter or the sync status, not the results.
+      return {
+        ...promoNotes(status, chain ? [chain] : status.map((s) => s.chain)),
+        deals: findDeals(db, { query, chain, couponsOnly, includeClubPromos, limit }),
+      };
     }),
   );
 
@@ -1132,8 +1141,10 @@ export function createServer() {
               }
             : null,
       });
+      const notes = promoNotes(getSyncStatus(db), comparison.chains.map((c) => c.chain));
       if (verifyStock) comparison = await applyVerifyStockToComparison(comparison);
       return {
+        ...notes,
         sourceChain: chain,
         ...(cart.storeId ? { sourceStoreId: cart.storeId } : {}),
         ...(cart.storeSource ? { sourceStoreSource: cart.storeSource } : {}),
@@ -1279,6 +1290,7 @@ export function createServer() {
       if (!basketItems.length) return { chain, orderId: targetOrderId, error: "Order has no recognizable items." };
       const comparison = compareBasket(db, basketItems, { mode, deliveryOnly: true, channel: "online", includeClubPromos, includeCoupons });
       return {
+        ...promoNotes(getSyncStatus(db), comparison.chains.map((c) => c.chain)),
         sourceChain: chain,
         sourceOrderId: targetOrderId,
         sourceTotalPaid: details.totalPrice,
@@ -1367,7 +1379,7 @@ if (isMain && process.env.MCP_TRANSPORT === "http") {
   const syncHour = syncHourRaw === "off" || syncHourRaw === "false" ? -1 : Number(syncHourRaw);
   const runBgSync = () => {
     syncAll()
-      .then((res) => console.error(`Background ${ALL_CHAINS.length}-chain sync:`, JSON.stringify(res.map((r) => ({ chain: r.chain, items: r.itemCount, promos: r.promoCount, error: r.error })))))
+      .then((res) => console.error(`Background ${ALL_CHAINS.length}-chain sync:`, JSON.stringify(res.map((r) => ({ chain: r.chain, items: r.itemCount, promos: r.promoCount, promoError: r.promoError, error: r.error })))))
       .catch((e) => console.error("Background sync error:", e));
   };
   if (getSyncStatus(getDb()).length < ALL_CHAINS.length) setTimeout(runBgSync, 2000).unref();

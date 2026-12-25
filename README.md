@@ -9,6 +9,7 @@ Unofficial. Not affiliated with any supermarket chain.
 
 - Compares prices and promotions across 8 chains that deliver online, using the official price-transparency feeds (`PriceFull`, `PromoFull`, `StoresFull`). It prefers each chain's online-store feed and skips Eilat (VAT-free) branches. Price comparisons leave out club-only promotions and coupons unless you ask for them.
 - Prices a whole shopping list per chain, with an estimated delivery fee, cheaper same-size or private-label swaps, multi-buy tips, and a split-basket tip when using two stores saves at least ₪25 after delivery fees.
+- Applies a promotion only while it is active (start and end, weekdays, Israel time) and only up to its quantity or redemption limit. When a chain's promotions cannot be downloaded, its old ones are removed, totals use regular prices and the answer says so (`promoWarning`). Promotions taken from another branch's file carry `otherBranchStoreId`.
 - Searches a chain's live online catalog for current price and stock.
 - Reads your orders and delivery slots, and re-prices your last order across all chains.
 - Fills, edits and clears your online cart, books a delivery slot and opens a placed order for editing. These are off unless the server sets `GROCERY_ALLOW_WRITES=true`. It never pays: checkout is a link you open yourself.
