@@ -180,7 +180,8 @@ test("rankChains on live-style entries, as the Rami Levy merge builds them", (t)
     const quote = quoteDelivery(chain, total);
     return { chain, total, matched: 1, ...quote, landedTotal: total + quote.estimatedDeliveryFee };
   };
-  const rows = [{ perChain: { rami_levy: { lineTotal: 80 }, shufersal: { lineTotal: 110 } } }];
+  const cell = (lineTotal) => ({ barcode: "7290000000017", lineTotal });
+  const rows = [{ perChain: { rami_levy: cell(80), shufersal: cell(110) } }];
   const res = rankChains([entry("rami_levy", 80), entry("shufersal", 110)], rows, 1);
   assert.deepEqual(res.chains.map((c) => c.chain), ["shufersal", "rami_levy"]);
   assert.equal(res.cheapestChain, "shufersal");
