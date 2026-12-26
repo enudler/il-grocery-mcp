@@ -119,6 +119,10 @@ export const normalizeText = (s) =>
     .replace(/(^|\s)(?:קילוגרם|קילו|קג)(?=\s|$)/g, "$1kg")
     .replace(/(\d+)\s*(?:יחידות|יח)(?=\s|$)/g, "$1 יח")
     .replace(/\s+/g, " ")
+    // Shortened and glued olive oil names ("ש.זית", "שמ.זית", "בש.זית", "שמןזית", "ז.כתית"), after dots became spaces
+    .replace(/(^|\s)(?:ש זית|שזית|שמ זית|שמזית|שמןזית)(?=\s|$)/g, "$1שמן זית")
+    .replace(/(^|\s)(?:בש זית|בשזית|בשמ זית|בשמזית)(?=\s|$)/g, "$1בשמן זית")
+    .replace(/(^|\s)ז כתית(?=\s|$)/g, "$1זית כתית")
     .trim();
 
 const STORE_NOISE_PHRASES = [
@@ -170,6 +174,8 @@ const TOKEN_SYNONYMS = {
   ביצי: ["ביצים"],
   טימין: ["קורנית"],
   קורנית: ["טימין"],
+  סרדינים: ["סרדין"],
+  סרדין: ["סרדינים"],
 };
 
 const PHRASE_SYNONYMS = [
@@ -349,6 +355,251 @@ const PROTEIN_FAMILIES = {
   poultry: /(?:^|\s)(?:עוף|הודו|פרגית|פרגיות|שניצל|כנפיים|כרעיים|שוקיים)(?=\s|$)/,
   beef: /(?:^|\s)(?:בקר|עגל|כבש|טלה|אנטריקוט|סינטה|רוסטביף|שייטל|צלי)(?=\s|$)/,
 };
+
+const PLANT_MILKS = ["oat", "soy", "almond", "rice", "coconut"];
+/** Plant milks also sold as "משקה". Not coconut: a coconut drink is not coconut milk. */
+const DRINK_MILKS = ["oat", "soy", "almond", "rice"];
+/** A name with one of these is another product than a plant milk, unless the query says it too. */
+const NOT_PLANT_MILK = [["קפה"], ["שוקו", "שוקולד"], ["בטעם"], ["יוגורט"]];
+/** Flavours that put a plant milk after a plain one. "וני" is a cut-off "וניל". */
+const MILK_FLAVOURS = ["וני", "וניל", "ווניל", "בוניל", "תמר", "תמרים", "קרמל", "בננה", "תות", "לוז", "אגוזים", "דבש", "מייפל", "קינמון"];
+/** Products that may be packed in or made with oil: with one of these in a name, the oil is not the product. */
+const NOT_OIL = [
+  "טונה", "סרדין", "סרדינים", "מקרל", "אנשובי", "לבנה", "לאבנה", "גבינה", "גבינת", "ממרח", "פסטו", "סלט", "חומוס",
+  "עגבניות", "קרקר", "קרקרים", "פריכיות", "לחם", "ציפס", "חטיף", "סבון", "אלסבון", "פלמוליב", "שמפו", "קרם",
+];
+const OIL_TYPES = { olive: ["זית"], canola: ["קנולה"], soy: ["סויה"], sunflower: ["חמניות"] };
+/** How a canned fish is packed. A shortened name may say "שמן זית" without "בשמן". */
+const PACKED_IN = {
+  water: ["במים", "מים"],
+  oil: ["בשמן", "שמן זית", "שמן קנולה", "שמן סויה", "שמן חמניות", "שמן צמחי"],
+};
+
+/**
+ * Words that name the KIND of a product. A query that names a kind only matches names of the same kind.
+ * A facet passes when the query and the name state the same kinds. When the query states none, anything
+ * passes, unless the facet is `required`: then the name must state none either (plain milk is cow milk).
+ * With `unstatedLast`, a name that states none passes too, after the names that state the kind.
+ */
+const KIND_FAMILIES = [
+  {
+    heads: ["שמן"],
+    isOil: true,
+    facets: [
+      {
+        kinds: {
+          olive: ["זית", "זיתים"],
+          canola: ["קנולה", "לפתית"],
+          sunflower: ["חמניות", "חמנית"],
+          soy: ["סויה"],
+          corn: ["תירס"],
+          grapeseed: ["ענבים"],
+          sesame: ["שומשום", "שומשמין"],
+          coconut: ["קוקוס"],
+          avocado: ["אבוקדו"],
+          flax: ["פשתן"],
+          safflower: ["חריע"],
+          vegetable: ["צמחי"],
+        },
+      },
+    ],
+  },
+  {
+    heads: ["אורז"],
+    facets: [
+      { kinds: { basmati: ["בסמטי"], jasmine: ["יסמין"], round: ["עגול", "סושי", "לסושי"], persian: ["פרסי"] } },
+      { required: true, kinds: { whole: ["מלא"] } },
+    ],
+  },
+  {
+    heads: ["חלב"],
+    isMilk: true,
+    unless: "שוקולד",
+    facets: [
+      {
+        required: true,
+        kinds: {
+          oat: ["שיבולת"],
+          soy: ["סויה"],
+          almond: ["שקדים", "שקד"],
+          rice: ["אורז"],
+          coconut: ["קוקוס"],
+          goat: ["עיזים", "עזים"],
+          sheep: ["כבשים"],
+        },
+      },
+    ],
+  },
+  {
+    heads: ["קמח"],
+    facets: [
+      {
+        required: true,
+        kinds: {
+          whole: ["מלא", "מלאה"],
+          spelt: ["כוסמין"],
+          rye: ["שיפון"],
+          almond: ["שקדים"],
+          corn: ["תירס"],
+          rice: ["אורז"],
+          chickpea: ["חומוס"],
+          coconut: ["קוקוס"],
+          selfRising: ["תופח"],
+        },
+      },
+    ],
+  },
+  { heads: ["קפה"], facets: [{ required: true, kinds: { decaf: ["נטול", "ללא קפאין"] } }] },
+  {
+    heads: ["טונה"],
+    product: ["טונה"], // sardines in the same oil are not tuna
+    isFish: true,
+    facets: [{ kinds: PACKED_IN }, { kinds: OIL_TYPES }],
+  },
+  {
+    heads: ["סרדינים", "סרדין"],
+    product: ["סרדינים", "סרדין"],
+    isFish: true,
+    facets: [{ kinds: PACKED_IN }, { unstatedLast: true, kinds: { ...OIL_TYPES, vegetable: ["צמחי"] } }],
+  },
+];
+
+/** Whole words only and no brand names, so "עץ הזית" never reads as "זית". */
+const kindText = (text) => ` ${stripBrands(text).split(/[\s+&%]+/).filter(Boolean).join(" ")} `;
+const hasWord = (text, word) => text.includes(` ${word} `);
+
+/** `joined` also reads a kind written with "ו" ("שקדים ואורז"). */
+function statedKinds(family, facet, text, { joined = false } = {}) {
+  const says = (alias) => hasWord(text, alias) || (joined && hasWord(text, `ו${alias}`));
+  const found = Object.keys(facet.kinds).filter((k) => facet.kinds[k].some(says));
+  // "כתית" (virgin) on its own means olive oil.
+  if (family.isOil && !found.length && hasWord(text, "כתית")) found.push("olive");
+  return found.join();
+}
+
+const allIn = (stated, kinds) => Boolean(stated) && stated.split(",").every((k) => kinds.includes(k));
+
+function asksFor(family, q) {
+  if (family.unless && hasWord(q, family.unless)) return false;
+  // "משקה סויה" asks for soy milk, never for soy beans.
+  if (family.isMilk && hasWord(q, "משקה") && allIn(statedKinds(family, family.facets[0], q), DRINK_MILKS)) return true;
+  const head = family.heads.some((h) => hasWord(q, h));
+  if (!family.isOil) return head;
+  // "כתית" (virgin) alone asks for olive oil, but not where something is packed "בשמן" ("טונה בשמן זית כתית").
+  return (head || (hasWord(q, "כתית") && !hasWord(q, "בשמן"))) && !NOT_OIL.some((w) => hasWord(q, w));
+}
+
+/** The plant milks `q` (a kindText) asks for, or "". */
+function plantMilk(q) {
+  const milk = KIND_FAMILIES.find((f) => f.isMilk);
+  if (!asksFor(milk, q)) return "";
+  const stated = statedKinds(milk, milk.facets[0], q);
+  return allIn(stated, PLANT_MILKS) ? stated : "";
+}
+
+/** True for a plant milk that may be sold as "משקה" ("חלב שיבולת שועל"). */
+const asksForPlantDrink = (query) => allIn(plantMilk(kindText(query)), DRINK_MILKS);
+
+/** The words that name the plant milks `query` asks for. */
+function plantMilkWords(query) {
+  const asked = plantMilk(kindText(query));
+  const { kinds } = KIND_FAMILIES.find((f) => f.isMilk).facets[0];
+  return asked ? asked.split(",").flatMap((k) => kinds[k]) : [];
+}
+
+/** True for plant milk and fish in oil, which are never fresh produce, with or without a size. */
+function asksForPackedKind(query) {
+  const q = kindText(query);
+  const inOil = hasWord(q, "בשמן") || hasWord(q, "שמן");
+  return Boolean(plantMilk(q)) || (inOil && KIND_FAMILIES.some((f) => f.isFish && asksFor(f, q)));
+}
+
+/** Null when the milk `name` is another kind than `wanted`; otherwise its rank. */
+function plantMilkRank(family, wanted, q, name) {
+  const asked = wanted.split(",");
+  const found = statedKinds(family, family.facets[0], name, { joined: true }).split(",");
+  // A mix of plant milks holds the one asked for, but comes after a plain one.
+  if (!asked.every((k) => found.includes(k)) || !allIn(found.join(), [...DRINK_MILKS, ...asked])) return null;
+  const isProduct =
+    hasWord(name, "חלב") ||
+    (allIn(wanted, DRINK_MILKS) && (hasWord(name, "משקה") || hasWord(name, "בריסטה"))) ||
+    (wanted === "coconut" && hasWord(name, "נוזל אגוזי קוקוס"));
+  const says = (text) => (w) => hasWord(text, w);
+  if (!isProduct || NOT_PLANT_MILK.some((words) => words.some(says(name)) && !words.some(says(q)))) return null;
+  return found.length > asked.length || MILK_FLAVOURS.some((w) => hasWord(name, w) && !hasWord(q, w)) ? 1 : 0;
+}
+
+function familyRank(family, wanted, q, name) {
+  if (family.isMilk) {
+    if (allIn(wanted[0], PLANT_MILKS)) return plantMilkRank(family, wanted[0], q, name);
+    if (!hasWord(name, "חלב")) return null; // oats or a drink are not milk
+  }
+  if (family.product && !family.product.some((w) => hasWord(name, w))) return null;
+  let rank = 0;
+  for (const [i, facet] of family.facets.entries()) {
+    if (!wanted[i] && !facet.required) continue;
+    const found = statedKinds(family, facet, name, { joined: family.isMilk });
+    if (!found && facet.unstatedLast) {
+      rank = 1;
+      continue;
+    }
+    if (found !== wanted[i]) return null;
+    if (!family.isOil) continue;
+    // An oil of a kind must be the oil itself, not tuna or olives in it ("טונה בשמן זית כתית").
+    const isOil = hasWord(name, "שמן") || (hasWord(name, "כתית") && !hasWord(name, "בשמן"));
+    const otherProduct =
+      NOT_OIL.some((w) => hasWord(name, w)) ||
+      (hasWord(name, "זיתים") && !hasWord(name, "שמן זיתים")) ||
+      (found === "olive" && hasWord(name, "מוצק")); // a soap bar
+    if (!isOil || otherProduct) return null;
+  }
+  return rank;
+}
+
+/**
+ * A ranking of product names against the kinds `query` names, or null when it names no kind of product.
+ * It gives null for another kind, and otherwise a rank where 0 is best.
+ */
+function kindRanker(query) {
+  const q = kindText(query);
+  const families = KIND_FAMILIES.filter((f) => asksFor(f, q));
+  if (!families.length) return null;
+  const rules = families.map((family) => ({ family, wanted: family.facets.map((facet) => statedKinds(family, facet, q)) }));
+  return (name) => {
+    const n = kindText(name);
+    let worst = 0;
+    for (const { family, wanted } of rules) {
+      const rank = familyRank(family, wanted, q, n);
+      if (rank === null) return null;
+      worst = Math.max(worst, rank);
+    }
+    return worst;
+  };
+}
+
+/** The items of the best rank there is, so a mix or a flavour is taken only when no plain one is left. */
+function preferredKind(rank, items) {
+  if (!rank || !items.length) return items;
+  const ranks = items.map((it) => rank(it.name) ?? 0);
+  const best = Math.min(...ranks);
+  return items.filter((_, i) => ranks[i] === best);
+}
+
+export function matchesKind(query, name) {
+  const rank = kindRanker(query);
+  return !rank || rank(name) !== null;
+}
+
+/** The items of the kind `query` names, the preferred ones first. */
+export function filterByKind(query, items = []) {
+  const rank = kindRanker(query);
+  if (!rank) return items;
+  return items
+    .map((it) => ({ it, r: rank(it.name) }))
+    .filter((x) => x.r !== null)
+    .sort((a, b) => a.r - b.r)
+    .map((x) => x.it);
+}
 
 export function detectProteinFamily(text) {
   const n = normalizeText(text);
@@ -670,7 +921,7 @@ export function initDb(filePath) {
   db.exec("CREATE INDEX IF NOT EXISTS idx_prices_norm_name ON prices(norm_name)");
 
   // Backfill norm_name on existing rows once or after normalization schema upgrade
-  const NORM_VERSION = 4;
+  const NORM_VERSION = 5;
   const curVersion = db.prepare("PRAGMA user_version").get()?.user_version ?? 0;
   const missing = curVersion < NORM_VERSION
     ? db.prepare("SELECT chain, barcode, name FROM prices LIMIT 1").all()
@@ -1230,8 +1481,14 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
   const scoreMap = new Map();
   const hasPackagedHint = PACKAGED_HINT_RE.test(normQuery);
 
+  const plantDrink = asksForPlantDrink(q);
+  const packedKind = asksForPackedKind(q);
+
   const buildVariants = (tok) => {
     const out = new Set([tok]);
+    // Second place, so that a "משקה" name scores like a "חלב" name.
+    if (plantDrink && tok === "חלב") out.add("משקה");
+    if (packedKind && tok === "בשמן") out.add("שמן"); // "טונה ש.זית"
     for (const st of hebrewStems(tok)) out.add(st);
     const prevIdx = tokens.indexOf(tok) - 1;
     const prevIsNum = prevIdx >= 0 && /^\d+(?:\.\d+)?$/.test(tokens[prevIdx]);
@@ -1241,6 +1498,11 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
     }
     return [...out];
   };
+
+  // Inside SQL, before its LIMIT: a row of the wrong kind never counts as found, so the fallbacks still run,
+  // and many such rows cannot push the right kind out of the results.
+  const kind = kindRanker(q);
+  if (kind) db.function("is_query_kind", (name) => (kind(name) === null ? 0 : 1));
 
   const runTokenQuery = (tokList, { useOr = false, minHits = 1 } = {}) => {
     if (!tokList.length) return [];
@@ -1337,7 +1599,7 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
       scoreParts.push(`(CASE WHEN ${conds} THEN -200 ELSE 0 END)`);
       for (const w of activePetWords) scoreParams.push(`% ${escapeLike(w)} %`);
     }
-    const activeDerivWords = DERIVATIVE_WORDS.filter((w) => !normQuery.includes(w));
+    const activeDerivWords = DERIVATIVE_WORDS.filter((w) => !normQuery.includes(w) && !(plantDrink && w === "משקה"));
     if (activeDerivWords.length) {
       const conds = activeDerivWords.map(() => "(' ' || norm_name || ' ') LIKE ? ESCAPE '\\'").join(" OR ");
       scoreParts.push(`(CASE WHEN ${conds} THEN -70 ELSE 0 END)`);
@@ -1354,6 +1616,7 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
       whereClauses.push("chain = ?");
       whereParams.push(chain);
     }
+    if (kind) whereClauses.push("is_query_kind(name)");
 
     const relExpr = scoreParts.join(" + ");
     const sql = `
@@ -1475,6 +1738,17 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
       }
     }
 
+    // Real names leave words out ("אלפרו בריסטה שיבולת", "נוזל אגוזי קוקוס"), so also look for every name with
+    // the plant in it. The kind check drops all that are not this plant milk.
+    const seenRows = new Set(rows.map((r) => `${r.chain}:${r.barcode}`));
+    for (const word of plantMilkWords(q)) {
+      for (const r of runTokenQuery([word])) {
+        const key = `${r.chain}:${r.barcode}`;
+        if (!seenRows.has(key)) rows.push(r);
+        seenRows.add(key);
+      }
+    }
+
     for (const r of rows) {
       if (!scoreMap.has(r.item_key) || r.best_rel > scoreMap.get(r.item_key)) scoreMap.set(r.item_key, r.best_rel);
     }
@@ -1484,7 +1758,9 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
 
   // Hard guardrails for text queries (apply to BOTH exact and cheapest_alternative)
   const expandedForBlock = expandPhraseSynonyms(normQuery);
-  const activeHardBlock = !isBarcodeQuery ? HARD_BLOCK_WORDS.filter((w) => !expandedForBlock.includes(w)) : [];
+  const activeHardBlock = !isBarcodeQuery
+    ? HARD_BLOCK_WORDS.filter((w) => !expandedForBlock.includes(w) && !(plantDrink && w === "משקה"))
+    : [];
   const blockMaadan = !isBarcodeQuery && !/מילקי|דנונה|יופלה|מולר|קרלו|גמדים|מעדן/.test(expandedForBlock);
   const queryFatMatches = !isBarcodeQuery ? [...normQuery.matchAll(/\b(\d+(?:\.\d+)?)\s*%/g)].map((m) => m[1]) : [];
   const wantsKgOrWeighted = /\b(?:kg|קג|במשקל)\b/.test(normQuery);
@@ -1493,7 +1769,7 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
   const wantsEmekNotTal = normQuery.includes("עמק") && !normQuery.includes("טל");
   const wantsNonAlcoholic = !isBarcodeQuery && NON_ALCOHOLIC_RE.test(q);
   const wantsWipes = !isBarcodeQuery && WET_WIPE_RE.test(q);
-  const isPlainProduceSearch = !isBarcodeQuery && !hasPackagedHint && !PRODUCE_PROCESSED_RE.test(expandedForBlock);
+  const isPlainProduceSearch = !isBarcodeQuery && !hasPackagedHint && !packedKind && !PRODUCE_PROCESSED_RE.test(expandedForBlock);
   const queryProtein = !isBarcodeQuery ? detectProteinFamily(q) : null;
   const queryEggSize = !isBarcodeQuery ? extractEggSize(q) : null;
   const queryIsActualEgg = !isBarcodeQuery && isActualEggCarton(q);
@@ -1798,7 +2074,8 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
 
   const hasPositive = list.some((e) => e.score > 0);
   const filtered = hasPositive ? list.filter((e) => e.score > 0) : list;
-  filtered.sort((a, b) => b.score - a.score || Object.keys(b.prices).length - Object.keys(a.prices).length || a.cheapestPrice - b.cheapestPrice);
+  const rankOf = new Map(kind ? filtered.map((e) => [e, kind(e.name) ?? 0]) : []);
+  filtered.sort((a, b) => (rankOf.get(a) ?? 0) - (rankOf.get(b) ?? 0) || b.score - a.score || Object.keys(b.prices).length - Object.keys(a.prices).length || a.cheapestPrice - b.cheapestPrice);
   return filtered.slice(0, limit);
 }
 
@@ -2180,7 +2457,8 @@ export function compareBasket(
 
     const fallbackText = req.name ? cleanQueryForTextSearch(req.name) : "";
     const normReq = normalizeText(effectiveQuery);
-    const isPlainProduceQuery = !isBarcodeReq && !chainSpecificPlu && !PACKAGED_HINT_RE.test(normReq);
+    const isPlainProduceQuery =
+      !isBarcodeReq && !chainSpecificPlu && !PACKAGED_HINT_RE.test(normReq) && !asksForPackedKind(effectiveQuery);
     let candidates = chainSpecificPlu ? [] : searchProducts(db, effectiveQuery, { limit: 80, includeClubPromos, includeCoupons });
     const resolvedFallbackText =
       fallbackText || (isBarcodeReq && candidates[0]?.name ? cleanQueryForTextSearch(candidates[0].name) : "");
@@ -2194,8 +2472,10 @@ export function compareBasket(
     const genericQuery = genericSource ? stripBrands(genericSource) : "";
     const hasBrand = Boolean(genericQuery && genericQuery !== normalizeText(genericSource));
     const genericAll = hasBrand && !chainSpecificPlu ? searchProducts(db, genericQuery, { limit: 80, includeClubPromos, includeCoupons }) : [];
-    const topScore = candidates[0]?.score ?? 0;
-    const topTier = candidates.filter((c) => c.score >= Math.max(10, topScore - 25));
+    const kindRank = kindRanker(genericSource || effectiveQuery);
+    const bestKind = preferredKind(kindRank, candidates);
+    const topScore = bestKind[0]?.score ?? 0;
+    const topTier = bestKind.filter((c) => c.score >= Math.max(10, topScore - 25));
     const hasWeightedTop = isPlainProduceQuery && candidates.some((c) => c.isWeighted && c.score >= topScore - 40);
     const wantsFreshHerb = !isBarcodeReq && HAS_FRESHNESS_ADJ_RE.test(normReq) && FRESH_HERB_RE.test(normReq) && !CONTRADICTORY_DRY_RE.test(normReq);
     const isSpiceQuery = !isBarcodeReq && SPICE_HERB_RE.test(normReq) && !/\b(?:kg|קג|במשקל|1000)\b/.test(normReq) && !wantsFreshHerb;
@@ -2215,7 +2495,7 @@ export function compareBasket(
       }
       const nonSpec = p.filter((c) => !hasUnsolicitedSpecialty(c));
       if (nonSpec.length) return nonSpec;
-      const broaderNonSpec = candidates.filter((c) => c.score >= Math.max(10, topScore - 70) && !hasUnsolicitedSpecialty(c));
+      const broaderNonSpec = bestKind.filter((c) => c.score >= Math.max(10, topScore - 70) && !hasUnsolicitedSpecialty(c));
       return broaderNonSpec.length ? broaderNonSpec : p;
     })();
 
@@ -2246,7 +2526,10 @@ export function compareBasket(
     const anchorSize = hasRetailSpice && retailSpiceMedian > 0 ? retailSpiceMedian : anchor?.baseKind && anchor.baseKind !== "unit" && anchor.baseSize > 0 ? anchor.baseSize : reqQuerySize?.size ?? 0;
     const targetIsMultipack = Boolean(anchor?.isMultipack || reqQuerySize?.isMultipack);
     const expandedSourceForBlock = expandPhraseSynonyms(normalizeText(genericSource || effectiveQuery));
-    const swapHardBlock = HARD_BLOCK_WORDS.filter((w) => !expandedSourceForBlock.includes(w));
+    const sourceIsPlantDrink = asksForPlantDrink(genericSource || effectiveQuery);
+    const swapHardBlock = HARD_BLOCK_WORDS.filter(
+      (w) => !expandedSourceForBlock.includes(w) && !(sourceIsPlantDrink && w === "משקה"),
+    );
     const CORE_FILLER = new Set(["g", "ml", "l", "kg", "יח", "ביג", "קרטון", "שקית", "בשקית", "בקבוק", "מארז", "שומן", "בתוספת", "דל", "קלוריות", "מוגז", "משקה", "גלילים"]);
     const sourceCoreTokens = normalizeText(genericQuery || genericSource)
       .split(" ")
@@ -2370,7 +2653,7 @@ export function compareBasket(
       addGood(relaxedCands);
       const goodChainCands = [...mergedMap.values()].filter((cand) => isCategoryCompatible(cand, c));
       const compatCands = goodChainCands.filter(sizeCompatible);
-      let pool = compatCands.length ? compatCands : targetIsMultipack || isBarcodeReq ? [] : goodChainCands;
+      let pool = preferredKind(kindRank, compatCands.length ? compatCands : targetIsMultipack || isBarcodeReq ? [] : goodChainCands);
       if (wantsFreshHerb && pool.length) {
         // Strict 3-tier herb fallback: (1) fresh bunch/60-150g clamshell -> (2) retail dried jar/packet -> (3) weighted 1kg bulk
         const freshTier1 = pool.filter((cand) => {
@@ -2816,9 +3099,13 @@ export function findCheaperAlternatives(db, query, { chain, quantity = 1, includ
   const refEffectiveUnitPrice = calcNormEffUnitPrice(refCalc.lineTotal, reference);
   const refEffUnit = reference.baseSize > 0 ? refCalc.lineTotal / (quantity * reference.baseSize) : refEffectiveUnitPrice;
 
+  const kind = kindRanker(genericQuery);
+  const refRank = kind?.(reference.name) ?? 0;
   const alternatives = [];
   for (const cand of candidates) {
     if (cand.barcode === reference.barcode) continue;
+    // Never offer a mix or a flavour in place of a plain product.
+    if ((kind?.(cand.name) ?? 0) > refRank) continue;
     if (reference.baseKind !== "unit" && cand.baseKind !== reference.baseKind) continue;
     for (const [c, pInfo] of Object.entries(cand.prices)) {
       if (chain && c !== chain) continue;
@@ -2933,8 +3220,13 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
   const norm = normalizeText(query);
   if (norm) {
     for (const tok of norm.split(" ").filter(Boolean).slice(0, 4)) {
-      where.push("(p.norm_name LIKE ? ESCAPE '\\' OR LOWER(pr.description) LIKE ? ESCAPE '\\')");
-      params.push(`%${escapeLike(tok)}%`, `%${escapeLike(tok)}%`);
+      let words = [tok];
+      if (tok === "חלב" && asksForPlantDrink(query)) words = [tok, "משקה", "בריסטה"];
+      else if (tok === "חלב" && asksForPackedKind(query)) words = [tok, "נוזל"];
+      else if (tok === "בשמן" && asksForPackedKind(query)) words = [tok, "שמן"];
+      else if (tok === "סרדינים") words = [tok, "סרדין"];
+      where.push(`(${words.map(() => "p.norm_name LIKE ? ESCAPE '\\' OR LOWER(pr.description) LIKE ? ESCAPE '\\'").join(" OR ")})`);
+      for (const w of words) params.push(`%${escapeLike(w)}%`, `%${escapeLike(w)}%`);
     }
   }
 
@@ -2957,8 +3249,11 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
     ${order}
   `;
   const scored = [];
+  const kind = kindRanker(query);
   // Iterate so that the rows of every stored promotion are not all held at once.
   for (const r of db.prepare(sql).iterate(...params)) {
+    // The product itself must be of the kind asked for: a promotion text naming it is not enough.
+    if (kind && kind(r.name) === null) continue;
     const qty = r.min_qty > 0 ? r.min_qty : 1;
     const promoObj = {
       description: r.description,
