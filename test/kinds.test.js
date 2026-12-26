@@ -7,6 +7,7 @@ import {
   compareBasket,
   filterByKind,
   findCheaperAlternatives,
+  findDeals,
   initDb,
   matchesKind,
   normalizeText,
@@ -220,4 +221,16 @@ PAIRS.forEach(([query, wrong, right, before], i) => {
     for (const mode of MODES) assert.deepEqual(offered(cell(both, { query }, mode)), [good.barcode], mode);
     assert.ok(!barcodes(findCheaperAlternatives(both, query).alternatives).includes(bad.barcode));
   });
+});
+
+test("deals: a promotion text naming olive does not make canola an olive oil deal", () => {
+  const db = initDb(":memory:");
+  const promo = (barcode, description) => ({ barcode, promoId: barcode, description, minQty: 1, discountedPrice: 7 });
+  upsertChainPrices(
+    db,
+    { chain: "shufersal", storeId: "1", channel: "online", fileName: "t.xml", items: [canola, olive] },
+    { status: "ok", promos: [promo(canola.barcode, "שמן עץ הזית במבצע"), promo(olive.barcode, "שמן במבצע")] },
+  );
+  assert.deepEqual(barcodes(findDeals(db, { query: "שמן זית" })), [olive.barcode]);
+  assert.equal(findDeals(db).length, 2);
 });

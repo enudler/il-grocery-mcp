@@ -3088,8 +3088,11 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
     ${order}
   `;
   const scored = [];
+  const kind = kindCheck(query);
   // Iterate so that the rows of every stored promotion are not all held at once.
   for (const r of db.prepare(sql).iterate(...params)) {
+    // The product itself must be of the kind asked for: a promotion text naming it is not enough.
+    if (kind && !kind(r.name)) continue;
     const qty = r.min_qty > 0 ? r.min_qty : 1;
     const promoObj = {
       description: r.description,
