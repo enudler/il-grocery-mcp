@@ -213,6 +213,73 @@ export const isActualEggCarton = (text) => {
   return true;
 };
 
+// A weight or volume unit after a number, and the pack size forms built on it.
+const SIZE_UNIT = `(מ"?ל|מל|ml|גרם|גר|ג'?|g|ליטר|לי|ל'?|l|ק"?ג|קג|kg)(?=\\s|$|[^א-תa-zA-Z])`;
+const SIZE_NUM = `(\\d+(?:\\.\\d+)?)`;
+const EACH_SIZE_RE = new RegExp(`${SIZE_NUM}\\s*${SIZE_UNIT}`, "gi");
+// "מארז 6 330 מל". A range ("מארז 7-9 560 גרם") does not match.
+const MARAZ_RE = new RegExp(`מארזי?\\s*(?:של\\s*)?(\\d+)(?:\\s*[xX×*]\\s*|\\s+)${SIZE_NUM}\\s*${SIZE_UNIT}`, "i");
+const PIECES = `(\\d+)\\s*(?:יחידות|יח['׳]?)(?![א-ת])`;
+const PIECES_FIRST_RE = new RegExp(`${PIECES}\\s*(של\\s*)?(?:כל\\s+אח[דת]\\s*)?${SIZE_NUM}\\s*${SIZE_UNIT}`, "i");
+const SIZE_FIRST_RE = new RegExp(`${SIZE_NUM}\\s*${SIZE_UNIT}\\s*${PIECES}`, "i");
+const EACH_ONE_RE = /(?:^|\s)כל\s+אח[דת](?=\s|$)/;
+const PRODUCT_RE = /(\d+(?:\.\d+)?)\s*(?:(?:מ"?ל|גרם|גר|ג'|ליטר|ק"?ג)\s*)?[xX×*]\s*(\d+(?:\.\d+)?)/g;
+const TOTAL_WORD_RE = /(?:^|\s)סה["״']{0,2}כ(?![א-ת])/;
+
+/** A number and its unit in grams or millilitres. */
+function baseSizeOf(value, unitRaw) {
+  const u = unitRaw.toLowerCase().replace(/["']/g, "");
+  if (/מל|ml/.test(u)) return { kind: "volume", size: value };
+  if (/ליטר|לי|ל|l/.test(u)) return { kind: "volume", size: value * 1000 };
+  if (/קג|kg/.test(u)) return { kind: "weight", size: value * 1000 };
+  return { kind: "weight", size: value };
+}
+
+/**
+ * A pack named in words ("שישיית", "מארז 6", "6 יחידות של"): `stated` is multiplied by the count,
+ * unless the name itself shows that it is already the total.
+ */
+function wordPack(raw, kind, stated, packCount) {
+  const same = (a, b) => Math.abs(a - b) < 0.5;
+  const sizes = [...raw.matchAll(EACH_SIZE_RE)]
+    .map((m) => baseSizeOf(parseFloat(m[1]), m[2]))
+    .filter((x) => x.kind === kind)
+    .map((x) => x.size);
+  let total = sizes.find((b) => sizes.some((a) => same(b, a * packCount))) ?? null;
+  if (total === null && TOTAL_WORD_RE.test(raw)) total = Math.max(stated, ...sizes);
+  if (total === null) {
+    const isProduct = [...raw.matchAll(PRODUCT_RE)].some((m) => {
+      const product = parseFloat(m[1]) * parseFloat(m[2]);
+      return same(product, stated) || same(product * 1000, stated);
+    });
+    if (isProduct) total = stated;
+  }
+  const size = Math.round(total ?? stated * packCount);
+  return {
+    kind,
+    size,
+    packCount,
+    perUnit: total === null ? stated : size / packCount,
+    isMultipack: true,
+    explicitMultipack: true,
+    packFrom: "word",
+    ...(total === null ? {} : { statedTotal: true }),
+  };
+}
+
+const isPackCount = (n) => n >= 2 && n <= 48;
+
+/** "N יחידות PER" in either order. Text alone cannot tell a per-piece size from a total. */
+function piecesPack(raw) {
+  const first = raw.match(PIECES_FIRST_RE);
+  const last = first ? null : raw.match(SIZE_FIRST_RE);
+  if (!first && !last) return null;
+  const packCount = parseInt(first ? first[1] : last[3], 10);
+  const { kind, size } = baseSizeOf(parseFloat(first ? first[3] : last[1]), first ? first[4] : last[2]);
+  if (!isPackCount(packCount) || !(size > 0)) return null;
+  return { kind, perUnit: size, packCount, saysEach: Boolean(first?.[2]) || EACH_ONE_RE.test(raw) };
+}
+
 const ZERO_DIET_RE = /(?:^|\s)(?:זירו|zero|דיאט|diet|מקס|max|פרי|free|ללא\s*סוכר|דל\s*קלוריות)(?=\s|$)/i;
 
 export function extractQuerySize(rawQuery) {
@@ -229,17 +296,13 @@ export function extractQuerySize(rawQuery) {
     return null;
   }
   const parseMultipackUnit = (packCount, per, unitRaw) => {
-    const u = unitRaw.toLowerCase().replace(/["']/g, "");
-    if (packCount >= 2 && packCount <= 48 && per > 0) {
-      if (/מל|ml/.test(u)) return { kind: "volume", size: Math.round(packCount * per), packCount, perUnit: per, isMultipack: true, explicitMultipack: true };
-      if (/ליטר|לי|ל|l/.test(u)) return { kind: "volume", size: Math.round(packCount * per * 1000), packCount, perUnit: per * 1000, isMultipack: true, explicitMultipack: true };
-      if (/קג|kg/.test(u)) return { kind: "weight", size: Math.round(packCount * per * 1000), packCount, perUnit: per * 1000, isMultipack: true, explicitMultipack: true };
-      return { kind: "weight", size: Math.round(packCount * per), packCount, perUnit: per, isMultipack: true, explicitMultipack: true };
-    }
-    return null;
+    if (!isPackCount(packCount) || !(per > 0)) return null;
+    const { kind, size: perUnit } = baseSizeOf(per, unitRaw);
+    return { kind, size: Math.round(packCount * perUnit), packCount, perUnit, isMultipack: true, explicitMultipack: true, packFrom: "x" };
   };
-  // 1a. Explicit multipack: packCount * perUnit unit (e.g. "6 * 1.5 ליטר", "6*330 מ\"ל", "12*150 מל", "6 330 מל")
-  const multiA = raw.match(/(\d+)\s*(?:[xX×*]|\s)\s*(\d+(?:\.\d+)?)\s*(מ"?ל|מל|ml|גרם|גר|ג'?|g|ליטר|לי|ל'?|l|ק"?ג|קג|kg)(?=\s|$|[^א-תa-zA-Z])/i);
+  // 1a. Explicit multipack: packCount * perUnit unit (e.g. "6 * 1.5 ליטר", "6*330 מ\"ל", "12*150 מל").
+  // A space is not "times": "7-9 560 גרם" is a pickle size and a weight.
+  const multiA = raw.match(/(\d+)\s*[xX×*]\s*(\d+(?:\.\d+)?)\s*(מ"?ל|מל|ml|גרם|גר|ג'?|g|ליטר|לי|ל'?|l|ק"?ג|קג|kg)(?=\s|$|[^א-תa-zA-Z])/i);
   if (multiA) {
     const res = parseMultipackUnit(parseInt(multiA[1], 10), parseFloat(multiA[2]), multiA[3]);
     if (res) return res;
@@ -266,6 +329,14 @@ export function extractQuerySize(rawQuery) {
       }
     }
   }
+  // 2a. Packs named in words: "מארז 6 330 מל", and "6 יחידות של 90 גרם" when the name says the size is per piece.
+  const maraz = raw.match(MARAZ_RE);
+  if (maraz && isPackCount(parseInt(maraz[1], 10))) {
+    const { kind, size } = baseSizeOf(parseFloat(maraz[2]), maraz[3]);
+    if (size > 0) return wordPack(raw, kind, size, parseInt(maraz[1], 10));
+  }
+  const pieces = piecesPack(raw);
+  if (pieces?.saysEach) return wordPack(raw, pieces.kind, pieces.perUnit, pieces.packCount);
   // 3. Single volume/weight + optional Hebrew named multipack multiplier (e.g. "שישיית קוקה קולה 1.75 ליטר" -> 6 * 1750 = 10500ml)
   const n = normalizeText(raw);
   const namedPack = [
@@ -291,11 +362,10 @@ export function extractQuerySize(rawQuery) {
     }
   }
 
-  if (namedPack && single) {
-    return { kind: single.kind, size: single.size * namedPack[1], packCount: namedPack[1], perUnit: single.size, isMultipack: true, explicitMultipack: true };
-  }
+  if (namedPack && single) return wordPack(raw, single.kind, single.size, namedPack[1]);
   if (namedPack) return { kind: "pack", size: namedPack[1], packCount: namedPack[1], isMultipack: true };
-  if (single) return { ...single, isMultipack: false };
+  // `pieces` lets normalizeUnit multiply when the feed's quantity confirms it.
+  if (single) return { ...single, isMultipack: false, ...(pieces ? { pieces } : {}) };
   return null;
 }
 
@@ -869,6 +939,33 @@ function inferSizeFromName(name) {
 
 const PIECE_UNIT_RE = /(?:^|[\s\d])ל?יח(?:ידה|ידות|['׳`])?(?=$|\s)|\b(?:units?|pcs)\b/i;
 
+/** The feed's quantity in grams or millilitres, or null. */
+function feedSize(qty, unit) {
+  if (!(qty > 0)) return null;
+  const big = qty >= 50 ? qty : qty * 1000;
+  if (/ק"?ג|קילוגרם/i.test(unit)) return { kind: "weight", size: big };
+  if (/גרם|גר/i.test(unit)) return { kind: "weight", size: qty };
+  if (/מ"?ל|מילי/i.test(unit)) return { kind: "volume", size: qty };
+  if (/ליטר/i.test(unit)) return { kind: "volume", size: big };
+  return null;
+}
+
+/** Let the feed's quantity decide whether a size named next to a word such as "יחידות" or "מארז" is the total. */
+function checkPackAgainstFeed(info, qty, unit) {
+  const feed = info && feedSize(qty, unit);
+  if (!feed) return info;
+  const { pieces } = info;
+  if (pieces && feed.kind === pieces.kind && Math.abs(feed.size - pieces.packCount * pieces.perUnit) < 0.5) {
+    const { packCount, perUnit, kind } = pieces;
+    return { kind, size: feed.size, packCount, perUnit, isMultipack: true, explicitMultipack: true };
+  }
+  // Weight only: drink feeds sometimes give the per-bottle volume.
+  if (info.packFrom === "word" && !info.statedTotal && info.kind === "weight" && feed.kind === "weight" && Math.abs(feed.size - info.perUnit) < 0.5) {
+    return { ...info, size: feed.size, perUnit: feed.size / info.packCount };
+  }
+  return info;
+}
+
 /** Normalize unit size & per-unit price for fair comparisons across sizes. */
 export function normalizeUnit(row) {
   const price = Number(row.price) || 0;
@@ -880,7 +977,7 @@ export function normalizeUnit(row) {
   const um = isUnknownMeasure(umRaw) ? "" : umRaw;
   const qty = Number(row.quantity) || 0;
   const rawUp = Number(row.unit_price) || 0;
-  const nameInfo = inferSizeFromName(name);
+  const nameInfo = checkPackAgainstFeed(inferSizeFromName(name), qty, uq || um);
   const nameHasMultipackCue = Boolean(nameInfo?.isMultipack) || /מארז|שמיניי?[הת]|שישיי?[הת]|רביעיי?[הת]|שלישיי?[הת]|\d+\s*[xX×*]\s*\d+/.test(name);
 
   if (row.is_weighted) {
@@ -1218,13 +1315,14 @@ export function computeBestLineTotal(
 /**
  * Relevance-ranked product search by barcode or Hebrew/English query across all synced chains.
  */
-export function searchProducts(db, query, { chain, limit = 15, includeClubPromos = false, includeCoupons = false, relaxed = false } = {}) {
+export function searchProducts(db, query, { chain, limit = 15, includeClubPromos = false, includeCoupons = false, relaxed = false, sizeText } = {}) {
   const q = String(query || "").trim();
   if (!q) return [];
 
   let rows = [];
   const normQuery = normalizeText(q);
-  const querySize = extractQuerySize(q);
+  // A query derived from another text has lost its "*", so the pack size is read from that text.
+  const querySize = extractQuerySize(sizeText ?? q);
   const rawTokens = normQuery.split(" ").filter(Boolean).slice(0, 8);
   const tokens = rawTokens.slice(0, 6);
   const scoreMap = new Map();
@@ -2161,6 +2259,7 @@ export function compareBasket(
     let resolvedFromPlu = null;
     let chainSpecificPlu = false;
     let effectiveQuery = rawQuery;
+    let pluName = "";
 
     if (isShortPluReq) {
       // Only resolve a short numeric PLU (1-6 digits) when an explicit name or explicit sourceChain is known.
@@ -2173,6 +2272,7 @@ export function compareBasket(
       if (canonicalName) {
         effectiveQuery = cleanQueryForTextSearch(canonicalName) || canonicalName;
         resolvedFromPlu = rawQuery;
+        pluName = canonicalName;
       } else {
         chainSpecificPlu = true;
       }
@@ -2181,19 +2281,21 @@ export function compareBasket(
     const fallbackText = req.name ? cleanQueryForTextSearch(req.name) : "";
     const normReq = normalizeText(effectiveQuery);
     const isPlainProduceQuery = !isBarcodeReq && !chainSpecificPlu && !PACKAGED_HINT_RE.test(normReq);
-    let candidates = chainSpecificPlu ? [] : searchProducts(db, effectiveQuery, { limit: 80, includeClubPromos, includeCoupons });
+    let candidates = chainSpecificPlu ? [] : searchProducts(db, effectiveQuery, { limit: 80, includeClubPromos, includeCoupons, sizeText: pluName || undefined });
+    // The uncleaned text behind each derived query, for its pack size.
+    const nameText = isBarcodeReq ? req.name || candidates[0]?.name || "" : pluName || effectiveQuery;
     const resolvedFallbackText =
       fallbackText || (isBarcodeReq && candidates[0]?.name ? cleanQueryForTextSearch(candidates[0].name) : "");
     const textCandidates =
       isBarcodeReq && resolvedFallbackText
-        ? searchProducts(db, resolvedFallbackText, { limit: 80, includeClubPromos, includeCoupons })
+        ? searchProducts(db, resolvedFallbackText, { limit: 80, includeClubPromos, includeCoupons, sizeText: nameText })
         : [];
     if (!candidates.length && textCandidates.length) candidates = textCandidates;
 
     const genericSource = isBarcodeReq ? resolvedFallbackText || candidates[0]?.name || "" : cleanQueryForTextSearch(effectiveQuery);
     const genericQuery = genericSource ? stripBrands(genericSource) : "";
     const hasBrand = Boolean(genericQuery && genericQuery !== normalizeText(genericSource));
-    const genericAll = hasBrand && !chainSpecificPlu ? searchProducts(db, genericQuery, { limit: 80, includeClubPromos, includeCoupons }) : [];
+    const genericAll = hasBrand && !chainSpecificPlu ? searchProducts(db, genericQuery, { limit: 80, includeClubPromos, includeCoupons, sizeText: nameText }) : [];
     const topScore = candidates[0]?.score ?? 0;
     const topTier = candidates.filter((c) => c.score >= Math.max(10, topScore - 25));
     const hasWeightedTop = isPlainProduceQuery && candidates.some((c) => c.isWeighted && c.score >= topScore - 40);
@@ -2233,7 +2335,7 @@ export function compareBasket(
           })[0]
         : anchorPool[0] ?? null;
 
-    const reqQuerySize = extractQuerySize(isBarcodeReq ? req.name || anchor?.name || "" : effectiveQuery);
+    const reqQuerySize = extractQuerySize(isBarcodeReq ? req.name || anchor?.name || "" : pluName || effectiveQuery);
     const retailSpiceMedian = (() => {
       if (!hasRetailSpice) return 0;
       const sizes = candidates
@@ -2335,7 +2437,7 @@ export function compareBasket(
       if (relaxedAll === null) {
         const relaxedSource = isBarcodeReq ? resolvedFallbackText : effectiveQuery;
         relaxedAll = relaxedSource
-          ? searchProducts(db, relaxedSource, { limit: 80, includeClubPromos, includeCoupons, relaxed: true })
+          ? searchProducts(db, relaxedSource, { limit: 80, includeClubPromos, includeCoupons, relaxed: true, sizeText: nameText })
           : [];
       }
       return relaxedAll.filter((x) => x.prices?.[c]);
@@ -2798,8 +2900,9 @@ export function findCheaperAlternatives(db, query, { chain, quantity = 1, includ
   const reference = refs[0];
   if (!reference) return { reference: null, genericQuery: stripBrands(query), alternatives: [] };
 
-  const genericQuery = stripBrands(/^\d{7,14}$/.test(query.trim()) ? reference.name : query);
-  const candidates = searchProducts(db, genericQuery, { chain, limit: 30, includeClubPromos, includeCoupons });
+  const sizeText = /^\d{7,14}$/.test(query.trim()) ? reference.name : query;
+  const genericQuery = stripBrands(sizeText);
+  const candidates = searchProducts(db, genericQuery, { chain, limit: 30, includeClubPromos, includeCoupons, sizeText });
 
   const calcNormEffUnitPrice = (lineTotal, item) => {
     if (item.isWeighted || item.unitMeasure === 'ק"ג') return round2(lineTotal / quantity);
