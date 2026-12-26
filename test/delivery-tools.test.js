@@ -148,3 +148,117 @@ test("tools answer without a cheapest chain, and the live merge re-ranks cleanly
   assert.equal(failed.chains.find((c) => c.chain === "rami_levy").matched, 0);
   assert.equal(failed.cheapestChain, "shufersal");
 });
+
+test("the live merge keeps loose produce weighed", async (t) => {
+  const { getDb, upsertChainPrices } = await import("../src/db.js");
+  const { createServer } = await import("../src/index.js");
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+
+  let live = {};
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (url !== "https://www.rami-levy.co.il/api/catalog") throw new Error("no network in tests");
+    const p = live[JSON.parse(init.body).q];
+    const data = p ? [{ id: p.id, barcode: p.barcode, name: p.name, price: { price: p.price }, available_in: [331], prop: { status: 2 } }] : [];
+    return new Response(JSON.stringify({ data }));
+  };
+  t.after(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "t", version: "0" });
+  await Promise.all([createServer().connect(a), client.connect(b)]);
+  t.after(() => client.close());
+  const call = async (name, args) => JSON.parse((await client.callTool({ name, arguments: args })).content[0].text);
+  const db = getDb();
+  const seed = (chains) => {
+    db.exec("DELETE FROM prices; DELETE FROM sync_meta");
+    for (const [chain, items] of Object.entries(chains)) {
+      upsertChainPrices(db, { chain, storeId: "1", channel: "online", fileName: "test.xml", items });
+    }
+  };
+
+  const produce = (tomato, cucumber) => [
+    { barcode: "3", name: "עגבניות", price: tomato, isWeighted: true },
+    { barcode: "4", name: "מלפפונים", price: cucumber, isWeighted: true },
+  ];
+  seed({ rami_levy: produce(5, 5), shufersal: produce(8, 8) });
+  live = {
+    "עגבניות": { id: 1, barcode: "3", name: "עגבניות", price: 6 },
+    "מלפפונים": { id: 2, barcode: "4", name: "מלפפונים", price: 6 },
+  };
+  const merged = await call("grocery_compare_basket", {
+    items: [{ query: "עגבניות" }, { query: "מלפפונים" }],
+    includeLiveRamiLevy: true,
+    store: "331",
+  });
+  assert.equal(merged.cheapestChain, "rami_levy");
+  for (const row of merged.items) {
+    const cell = row.perChain.rami_levy;
+    assert.equal(cell.stockSource, "live_api");
+    assert.equal(cell.weighted, true);
+    assert.equal(cell.packSize, "per kg (weighed)");
+    assert.equal(cell.unitPrice, 6);
+  }
+});
+
+test("balanced picks express only on what is really paid, size-adjusted too", async (t) => {
+  const { getDb, upsertChainPrices } = await import("../src/db.js");
+  const { createServer } = await import("../src/index.js");
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+
+  let live = {};
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (url !== "https://www.rami-levy.co.il/api/catalog") throw new Error("no network in tests");
+    const p = live[JSON.parse(init.body).q];
+    const data = p ? [{ id: p.id, barcode: p.barcode, name: p.name, price: { price: p.price }, available_in: [331], prop: { status: 2 } }] : [];
+    return new Response(JSON.stringify({ data }));
+  };
+  t.after(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "t", version: "0" });
+  await Promise.all([createServer().connect(a), client.connect(b)]);
+  t.after(() => client.close());
+  const call = async (name, args) => JSON.parse((await client.callTool({ name, arguments: args })).content[0].text);
+  const db = getDb();
+  const seed = (chains) => {
+    db.exec("DELETE FROM prices; DELETE FROM sync_meta");
+    for (const [chain, items] of Object.entries(chains)) {
+      upsertChainPrices(db, { chain, storeId: "1", channel: "online", fileName: "test.xml", items });
+    }
+  };
+
+  const items = [{ query: "קפה טחון" }, { query: "עוגיות" }];
+  const shop = (first, coffee, coffeeSize, cookies) => [
+    { barcode: String(7290000004000 + first), name: `קפה טחון ${coffeeSize}`, price: coffee },
+    { barcode: String(7290000004001 + first), name: "עוגיות", price: cookies },
+  ];
+  // The unsized item is left out of the ranking, but it is very much paid for. Express ranks first here on
+  // its lower delivery fee (first case), or close behind on the one shared item (second case).
+  for (const coffee of [40, 65]) {
+    seed({ shufersal: shop(0, 40, "1000 גרם", 10), wolt_market: shop(10, coffee, "1000 גרם", 200) });
+    const dear = await call("grocery_plan_shop", { items });
+    assert.equal(dear.recommended.chain, "shufersal", `coffee ${coffee}`);
+    assert.doesNotMatch(dear.recommended.reason, /Express/);
+  }
+
+  // Cheaper to pay, but only because the pack is smaller: size-adjusted it is more than ₪20 dearer.
+  seed({ shufersal: shop(0, 80, "1000 גרם", 10), wolt_market: shop(10, 65, "500 גרם", 10) });
+  const smaller = await call("grocery_plan_shop", { items });
+  assert.equal(smaller.recommended.chain, "shufersal");
+
+  // Paid: 65 + 15 + 14 against 40 + 10 + 35.9, so ₪8.1 more. On the shared coffee alone it would be ₪3.1.
+  seed({ shufersal: shop(0, 40, "1000 גרם", 10), wolt_market: shop(10, 65, "1000 גרם", 15) });
+  const close = await call("grocery_plan_shop", { items });
+  assert.equal(close.cheapestChainNote.includes("Left out, pack size unknown"), true);
+  assert.equal(close.recommended.chain, "wolt_market");
+  assert.equal(close.savingsSummary.fastestExpress.premiumVsCheapest, 8.1);
+  assert.match(close.recommended.reason, /only ₪8\.1 more/);
+});

@@ -336,19 +336,25 @@ async function mergeLiveRamiLevyIntoComparison(db, items, comparison, { store } 
     const hit = liveHits[i];
     if (hit && typeof hit.price === "number" && hit.price > 0) {
       const lineTotal = round2(hit.price * qty);
-      // Normalize unit using canonical SQLite barcode consensus when available, else name-based normalizeUnit
-      const bcMatch = hit.barcode && isUniversalBarcode(hit.barcode) && db ? searchProducts(db, hit.barcode, { limit: 1 })[0] : null;
-      const norm = bcMatch
+      // Same barcode as the synced cell being replaced: it is the same product, so keep its weighed flag and size.
+      // Otherwise the canonical SQLite barcode consensus, else name-based normalizeUnit.
+      const synced = row.perChain.rami_levy;
+      const same = hit.barcode && String(hit.barcode) === String(synced?.barcode) ? synced : null;
+      const bcMatch = !same && hit.barcode && isUniversalBarcode(hit.barcode) && db ? searchProducts(db, hit.barcode, { limit: 1 })[0] : null;
+      const known = same ?? bcMatch;
+      const weighted = Boolean(same ? same.weighted : bcMatch?.isWeighted);
+      const norm = known
         ? {
-            baseKind: bcMatch.baseKind,
-            baseSize: bcMatch.baseSize,
-            unitMeasure: bcMatch.unitMeasure,
-            sizeAssumed: bcMatch.sizeAssumed,
-            unitPrice:
-              (bcMatch.baseKind === "weight" || bcMatch.baseKind === "volume") && bcMatch.baseSize > 0
-                ? round2((hit.price / bcMatch.baseSize) * 100)
-                : bcMatch.baseSize > 1
-                  ? round2(hit.price / bcMatch.baseSize)
+            baseKind: known.baseKind,
+            baseSize: known.baseSize,
+            unitMeasure: known.unitMeasure,
+            sizeAssumed: known.sizeAssumed,
+            unitPrice: same?.weighted
+              ? hit.price
+              : (known.baseKind === "weight" || known.baseKind === "volume") && known.baseSize > 0
+                ? round2((hit.price / known.baseSize) * 100)
+                : known.baseSize > 1
+                  ? round2(hit.price / known.baseSize)
                   : hit.price,
           }
         : normalizeUnit({ name: hit.name, price: hit.price });
@@ -361,7 +367,7 @@ async function mergeLiveRamiLevyIntoComparison(db, items, comparison, { store } 
         baseKind: norm.baseKind,
         baseSize: norm.baseSize,
         ...(norm.sizeAssumed ? { sizeAssumed: true } : {}),
-        weighted: Boolean(bcMatch?.isWeighted),
+        weighted,
         exactBarcodeMatch: Boolean(isUniversalBarcode(req.query) && hit.barcode === String(req.query).trim()),
         regularTotal: lineTotal,
         lineTotal,
@@ -626,20 +632,41 @@ export function createServer() {
         city ? sp.findSelfpointBranches("freshmarket", city).catch(() => null) : null,
       ]);
 
-      // Size-adjusted landed difference; null when the two were not compared.
-      const expressPremium =
-        fastestExpress?.comparedLandedTotal != null && bestSmart
-          ? Math.round((fastestExpress.comparedLandedTotal - bestSmart.comparedLandedTotal) * 100) / 100
+      // Null when the two were not compared. The compared totals cover only shared items, so what the
+      // user is told is the difference of the amounts paid; the size-adjusted one is a second guard.
+      const premiumOver = (chain, base) =>
+        chain?.comparedLandedTotal != null && base
+          ? {
+              paid: Math.round((chain.landedTotal - base.landedTotal) * 100) / 100,
+              sizeAdjusted: Math.round((chain.comparedLandedTotal - base.comparedLandedTotal) * 100) / 100,
+            }
           : null;
+      const affordable = (premium) => premium !== null && premium.paid <= 20 && premium.sizeAdjusted <= 20;
+      // An express chain can rank first on the shared items alone, so express is measured against a supermarket.
+      const supermarket =
+        smart.chains
+          .filter((c) => c.speedTier !== "express" && c.comparedLandedTotal != null)
+          .sort(
+            (a, b) =>
+              Number(a.belowMinOrder === true) - Number(b.belowMinOrder === true) || a.comparedLandedTotal - b.comparedLandedTotal,
+          )[0] ?? null;
       let recommended = bestSmart;
       let recommendationReason = "Lowest total landed cost (basket + delivery) with smart swaps & active promos.";
       if (priority === "fastest" && fastestExpress) {
         recommended = fastestExpress;
         recommendationReason = `Fastest express delivery (${fastestExpress.typicalSpeed}).`;
-      } else if (priority === "balanced" && expressPremium !== null) {
-        if (fastestExpress.belowMinOrder !== true && expressPremium <= 20 && fastestExpress.matched >= bestSmart.matched) {
+      } else if (priority === "balanced" && bestSmart) {
+        const premium = premiumOver(fastestExpress, supermarket ?? bestSmart);
+        if (affordable(premium) && fastestExpress.belowMinOrder !== true && fastestExpress.matched >= bestSmart.matched) {
           recommended = fastestExpress;
-          recommendationReason = `Express delivery (${fastestExpress.typicalSpeed}) is only ₪${expressPremium} more than the cheapest supermarket.`;
+          const price = premium.paid > 0 ? `is only ₪${premium.paid} more than` : "costs no more than";
+          recommendationReason = `Express delivery (${fastestExpress.typicalSpeed}) ${price} the cheapest supermarket.`;
+        } else if (bestSmart.speedTier === "express" && supermarket && supermarket.belowMinOrder !== true) {
+          const own = premiumOver(bestSmart, supermarket);
+          if (!affordable(own) && supermarket.matched >= bestSmart.matched) {
+            recommended = supermarket;
+            recommendationReason = `${bestSmart.chain} delivers faster and is cheapest on the items that could be compared, but costs ₪${own.paid} more in total than ${supermarket.chain}.`;
+          }
         }
       }
 
@@ -691,7 +718,7 @@ export function createServer() {
                 landedTotal: fastestExpress.landedTotal,
                 ...feeStatus(fastestExpress),
                 typicalSpeed: fastestExpress.typicalSpeed,
-                premiumVsCheapest: sameMatchExpress ? expressPremium : null,
+                premiumVsCheapest: sameMatchExpress ? (premiumOver(fastestExpress, bestSmart)?.paid ?? null) : null,
               }
             : null,
         },
