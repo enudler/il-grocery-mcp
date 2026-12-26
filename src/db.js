@@ -119,6 +119,9 @@ export const normalizeText = (s) =>
     .replace(/(^|\s)(?:קילוגרם|קילו|קג)(?=\s|$)/g, "$1kg")
     .replace(/(\d+)\s*(?:יחידות|יח)(?=\s|$)/g, "$1 יח")
     .replace(/\s+/g, " ")
+    // Shortened and glued olive oil names ("ש.זית", "שמןזית", "ז.כתית"), after dots became spaces
+    .replace(/(^|\s)(?:ש זית|שזית|שמןזית)(?=\s|$)/g, "$1שמן זית")
+    .replace(/(^|\s)ז כתית(?=\s|$)/g, "$1זית כתית")
     .trim();
 
 const STORE_NOISE_PHRASES = [
@@ -670,7 +673,7 @@ export function initDb(filePath) {
   db.exec("CREATE INDEX IF NOT EXISTS idx_prices_norm_name ON prices(norm_name)");
 
   // Backfill norm_name on existing rows once or after normalization schema upgrade
-  const NORM_VERSION = 4;
+  const NORM_VERSION = 5;
   const curVersion = db.prepare("PRAGMA user_version").get()?.user_version ?? 0;
   const missing = curVersion < NORM_VERSION
     ? db.prepare("SELECT chain, barcode, name FROM prices LIMIT 1").all()
