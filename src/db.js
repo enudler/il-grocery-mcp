@@ -809,6 +809,17 @@ function addColumnIfMissing(db, table, col, def) {
 }
 
 /**
+ * True for a history price that came from a stored N.01: the price itself, or N.01 divided over `qty`
+ * units and rounded. A value that a round N gives too is not counted.
+ */
+function fromVoucherPrice(price, qty) {
+  if (Math.round(price * 100) % 100 === 1) return true;
+  if (!(qty > 1)) return false;
+  const shekels = Math.round(price * qty);
+  return price === round2((shekels * 100 + 1) / 100 / qty) && price !== round2(shekels / qty);
+}
+
+/**
  * Once: Keshet history points ending in .01 came from "ציפר N שח" read as a price. History keeps no
  * promotion text, so they are told by the price. They are listed here, not deleted.
  */
@@ -817,8 +828,13 @@ function flagVoucherHistory(db) {
   db.exec("BEGIN");
   try {
     db.exec("CREATE TABLE price_history_voided (chain TEXT NOT NULL, barcode TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY (chain, barcode, day))");
-    db.exec(`INSERT INTO price_history_voided SELECT chain, barcode, day FROM price_history
-      WHERE chain = 'keshet' AND promo_price < regular_price AND CAST(ROUND(promo_price * 100) AS INTEGER) % 100 = 1`);
+    const points = db
+      .prepare("SELECT chain, barcode, day, promo_price AS price, promo_min_qty AS qty FROM price_history WHERE chain = 'keshet' AND promo_price < regular_price")
+      .all();
+    const flag = db.prepare("INSERT INTO price_history_voided VALUES (?, ?, ?)");
+    for (const p of points) {
+      if (fromVoucherPrice(p.price, p.qty)) flag.run(p.chain, p.barcode, p.day);
+    }
     db.exec("COMMIT");
   } catch (e) {
     db.exec("ROLLBACK");
@@ -1415,10 +1431,26 @@ const voucherAmountOf = (description) => Number(VOUCHER_RE.exec(String(descripti
 const N_IN_ONE_RE = new RegExp(`(?<![\\d.])\\d+\\s*ב-?\\s*1(?![\\d.])(?!\\s*${CURRENCY})`, "g");
 const TARGET_PRICE_RE = new RegExp(`(?:^|\\s)ב-?\\s*(\\d+(?:\\.\\d+)?)(\\s*${CURRENCY})?(?=\\s|$|-)`, "g");
 
+// Without a currency, "ב N" is a price after a count ("2 ב 10"), at the end of the text or of its first part
+// ("שמפו ב 10"), or written with agorot ("ב 12.90"). "מגוון ב 3 ניחוחות" is none of these.
+const COUNT_BEFORE_RE = /(?:\d\s*(?:יח['׳]?|יחידות|ק["״]?ג|קילו|גרם|מארזים)?|זוג|שלישיי?ה|רביעיי?ה|שני|שתי)\s*$/;
+const OFFER_END_RE = /^\s*(?:$|[-,.;:()|!*+]|בלבד|ליח)/;
+const AGOROT_RE = /^\d+\.\d{2}$/;
+const MEASURE_AFTER_RE = /^\s*(?:ליטר|ל['׳]|ק["״]?ג|גרם|גר|מ["״]?ל|%)/;
+
+function hasOfferForm(desc, m) {
+  const after = desc.slice(m.index + m[0].length);
+  return (
+    COUNT_BEFORE_RE.test(desc.slice(0, m.index)) ||
+    OFFER_END_RE.test(after) ||
+    (AGOROT_RE.test(m[1]) && !MEASURE_AFTER_RE.test(after))
+  );
+}
+
 /** The price the text states ("ב 10", "ב1שח"), or null. A bare 1 is never one without a currency. */
 function statedTargetPrice(desc) {
   const found = [...desc.matchAll(TARGET_PRICE_RE)];
-  const m = found.find((x) => x[2]) ?? found.find((x) => Number(x[1]) !== 1);
+  const m = found.find((x) => x[2]) ?? found.find((x) => Number(x[1]) !== 1 && hasOfferForm(desc, x));
   return m ? Number(m[1]) : null;
 }
 
@@ -1584,11 +1616,10 @@ export function computeBestLineTotal(
     const minQty = p.minQty > 0 ? p.minQty : 1;
     let candidate = null;
     const desc = p.description || "";
-    const hasFixedTargetPrice = /(?:^|\s)ב-?\s*(\d+(?:\.\d+)?)(?:\s*(?:ש"?ח|ש|₪))?(?:\s|$|-)/.exec(desc);
     const isOnePlusOne = minQty === 2 && /1\s*\+\s*1|אחד\s*\+\s*אחד/.test(desc);
     const isSecondItem = minQty === 2 && /(?:ה?שני|ה-?2)\s*(?:ב|מתנה|חינם)/.test(desc);
     const payFor = parsePayFor(desc);
-    const isAmountOff = (p.rewardType === 3 || /ש"ח\s*הנחה/.test(desc)) && !hasFixedTargetPrice;
+    const isAmountOff = (p.rewardType === 3 || /ש"ח\s*הנחה/.test(desc)) && statedTargetPrice(desc) === null;
 
     if (payFor) {
       // The feed's price fields are ignored: they can be placeholders.
@@ -3632,7 +3663,7 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
       barcode: r.barcode,
       name: r.name,
       regularPrice: r.price,
-      minQty: voucher ? 1 : qty,
+      minQty: qty,
       promoTotal: voucher ? voucher.priceWithVoucher : calc.lineTotal,
       savings,
       ...(voucher ? { requiresVoucher: true } : {}),

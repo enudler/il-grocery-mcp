@@ -252,8 +252,8 @@ test('"ציפר N שח" is N off with a voucher: shown, never counted', async ()
 
   const deals = findDeals(db);
   assert.deepEqual(
-    deals.map((d) => [d.name, d.promoTotal, d.discountPercent, d.requiresVoucher]),
-    [["מארז טונה", 4.9, 51, true], ["מחבת", 119.9, 11, true]],
+    deals.map((d) => [d.name, d.promoTotal, d.discountPercent, d.requiresVoucher, d.minQty]),
+    [["מארז טונה", 4.9, 51, true, 1], ["מחבת", 119.9, 11, true, 2]],
   );
 
   db.prepare("UPDATE sync_meta SET history_ready = 1").run();
@@ -282,6 +282,56 @@ test("stored history points that came from a voucher price are not a low price",
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM price_history WHERE promo_price = 5.01").get().n, 1);
   db.close();
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("voucher history points stored per unit of a minimum quantity are voided, and no others", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "prices-"));
+  const file = path.join(dir, "p.sqlite");
+  let db = initDb(file);
+  const add = db.prepare("INSERT INTO price_history VALUES (?, ?, '2026-12-20', '1', 19.9, ?, ?)");
+  const points = [
+    ["keshet", "voucher of 5, two units", 2.51, 2],
+    ["keshet", "voucher of 10, three units", 3.34, 3],
+    ["keshet", "voucher, one unit", 5.01, 1],
+    ["keshet", "2 for 5", 2.5, 2],
+    ["keshet", "3 for 10", 3.33, 3],
+    ["keshet", "3 for 5", 1.67, 3],
+    ["keshet", "4 for 10", 2.5, 4],
+    ["keshet", "2 for 9.90", 4.95, 2],
+    ["rami_levy", "another chain", 2.51, 2],
+  ];
+  for (const p of points) add.run(...p);
+  db.exec("DROP TABLE price_history_voided");
+  db.close();
+  db = initDb(file);
+  assert.deepEqual(
+    db.prepare("SELECT barcode FROM price_history_voided ORDER BY barcode").all().map((r) => r.barcode),
+    ["voucher of 10, three units", "voucher of 5, two units", "voucher, one unit"],
+  );
+  db.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('an amount off stays one when the name says "3 ב 1"', () => {
+  for (const promo of [
+    { description: 'אבקה 3 ש"ח הנחה' },
+    { description: 'אבקה 3 ב 1 - 3 ש"ח הנחה' },
+    { description: "אבקה 3 ב 1", rewardType: 3 },
+  ]) {
+    assert.equal(line(15.9, 1, { ...promo, discountedPrice: 3 }).lineTotal, 12.9, promo.description);
+  }
+});
+
+test('"ב N" without a currency is a price only in the form of an offer', () => {
+  // The stored price equals regular minus N, so only the text tells which it is.
+  const total = (description) => line(15.9, 1, { description, discountedPrice: 12.9 }).lineTotal;
+  assert.equal(total("מגוון ב 3 ניחוחות"), 12.9);
+  assert.equal(total("אבקה ב 3"), 3);
+  assert.equal(total("אבקה ב 3 - מגוון"), 3);
+  assert.equal(total('אבקה ב 3 ש"ח'), 3);
+  assert.equal(line(25, 1, { description: "שמפו ב 10", discountedPrice: 15 }).lineTotal, 10);
+  // A price with agorot is not taken for an amount off.
+  assert.equal(line(15.9, 1, { description: "אבקה ב 12.90 מגוון", discountedPrice: 12.9, rewardType: 3 }).lineTotal, 12.9);
 });
 
 test('"3 ב 1" is not a price', () => {
