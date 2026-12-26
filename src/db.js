@@ -122,6 +122,8 @@ const normalizeName = (text) =>
     // "%3" and "3 אחוז" are "3%"
     .replace(/(?<!\d\s*)%\s*(\d+(?:\.\d+)?)/g, "$1%")
     .replace(/(\d+(?:\.\d+)?)\s*אחוז(?:ים)?(?=\s|$)/g, "$1%")
+    // "ש.שועל" is "שיבולת שועל"
+    .replace(/(^|\s)ש\s+שועל(?=\s|$)/g, "$1שיבולת שועל")
     // Normalize Hebrew spelling variants
     .replace(/(^|\s)לאבנה(?=\s|$)/g, "$1לבנה")
     // Normalize attached & standalone Hebrew weight/volume units
@@ -1505,6 +1507,19 @@ export function computeBestLineTotal(
 const noQuantity = (r) => !(r.quantity > 1 || (r.quantity > 0 && /ליטר|ק["״]?ג/.test(r.unit_qty ?? "")));
 
 /**
+ * Whether more names of the barcode state a single item of pack `p`'s size than state the pack.
+ * Then a name with no feed quantity is taken at its word ("1 ל" beside one "2*1 ליטר").
+ */
+function packOutnumbered(entries) {
+  const stated = entries.map((e) => extractQuerySize(e.r.name)).filter(Boolean);
+  return (p) => {
+    const count = (match) => stated.filter((s) => s.kind === p.kind && match(s)).length;
+    const singles = count((s) => !s.isMultipack && s.size === p.perUnit);
+    return singles > count((s) => s.explicitMultipack && s.perUnit === p.perUnit);
+  };
+}
+
+/**
  * Relevance-ranked product search by barcode or Hebrew/English query across all synced chains.
  */
 export function searchProducts(db, query, { chain, limit = 15, includeClubPromos = false, includeCoupons = false, relaxed = false, allowWords = [] } = {}) {
@@ -1928,13 +1943,15 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
 
     const groups = new Map();
     const namedPacks = measurable.map((e) => extractQuerySize(e.r.name)).filter((s) => s?.explicitMultipack && s.perUnit > 0);
+    const outnumbered = packOutnumbered(bucketEntries);
     for (const { r, normUnit: u } of measurable) {
       const key = `${u.baseKind}:${Math.round(u.baseSize)}`;
       const g = groups.get(key) ?? { count: 0, sample: u, hasMultipack: false, hasExplicitMultipack: false, named: 0 };
       g.count += 1;
       const stated = extractQuerySize(r.name);
       // With no quantity, "330 מל" beside another chain's "6*330" is one can, not a vote against the pack.
-      const oneCan = noQuantity(r) && !stated?.isMultipack && namedPacks.some((p) => p.kind === stated?.kind && p.perUnit === stated.size);
+      const oneCan =
+        noQuantity(r) && !stated?.isMultipack && namedPacks.some((p) => p.kind === stated?.kind && p.perUnit === stated.size && !outnumbered(p));
       if (!oneCan && stated?.kind === u.baseKind && Math.round(stated.size) === Math.round(u.baseSize)) g.named += 1;
       if (u.isMultipack) g.hasMultipack = true;
       if (u.explicitMultipack) g.hasExplicitMultipack = true;
@@ -2028,6 +2045,7 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
       cheapestPrice: Infinity,
       cheapestUnitPrice: Infinity,
     };
+    const outnumbered = packOutnumbered(consensusPool);
     const packs = consensusPool.map((e) => extractQuerySize(e.r.name)).filter((s) => s?.explicitMultipack && s.perUnit > 0);
     const near = (a, b) => Math.abs(a - b) <= b * 0.05;
     for (const { r, normUnit } of bucketEntries) {
@@ -2039,8 +2057,13 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
       const onePiece =
         stated &&
         !stated.isMultipack &&
-        (noQuantity(r) || near(normUnit.baseSize, consensus.baseSize)) &&
-        packs.some((p) => p.kind === stated.kind && near(p.perUnit, stated.size) && near(p.size, consensus.baseSize));
+        packs.some(
+          (p) =>
+            p.kind === stated.kind &&
+            near(p.perUnit, stated.size) &&
+            near(p.size, consensus.baseSize) &&
+            (noQuantity(r) ? !outnumbered(p) : near(normUnit.baseSize, consensus.baseSize)),
+        );
       const ownSize =
         !onePiece && stated && isMeasurableKind(stated.kind) && stated.size > 0 && !near(stated.size, consensus.baseSize)
           ? { baseKind: stated.kind, baseSize: stated.size, isMultipack: Boolean(stated.isMultipack), sizeAssumed: false }

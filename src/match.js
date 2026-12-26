@@ -99,7 +99,7 @@ const FOOD_HEADS = [
   "בורקס", "חטיף", "חטיפי", "ציפס", "מרק", "סלט", "רוטב", "קציצות", "משקה", "עוגה", "עוגת", "עוגיות", "פשטידה",
   "ממרח", "גלידה", "יוגורט", "מעדן", "קרקר", "פריכיות", "שוקולד", "סוכריות", "תבשיל", "קרם", "מילוי", "פיצה",
   "אטריות", "לחמניה", "מאפה", "ריבה", "ריבת", "מחית", "שניצל", "נקניק", "פסטרמה", "סבון", "שמפו", "שמן",
-  "גבינה", "גבינת", "לבנה", "טחינה", "זיתים", "טונה", "לחם", "פיתה", "חומוס", "חלב", "מקלות", "מלח", "לזניה", "טבורוג",
+  "גבינה", "גבינת", "לבנה", "טחינה", "זיתים", "טונה", "לחם", "פיתה", "חומוס", "חלב", "מקלות", "מלח", "לזניה", "טבורוג", "ניוקי",
 ];
 const CHEESES = ["קוטג", "מוצרלה", "ריקוטה", "פטה", "בולגרית", "צפתית", "עמק", "פרמזנ"];
 /** Heads that do belong to a noun. */
@@ -119,7 +119,12 @@ const PRODUCE_EXTRAS = [
   "עץ", "אדמה", "יבש", "סמיט", "זהוב", "גרני", "פינק", "ליידי", "גאלה", "חממה", "שדה", "אשכולות", "ארוז", "ארוזה",
   "ארוזים", "טרי", "טריה", "טרייה", "טריים", "מובחר", "שטוף", "ללא", "חרצנים", "אורך", "קטן", "גדול", "ערבי",
   "ישראלי", "תוצרת", "הארץ", "מיני", "לבבות", "במשקל", "מארז", "רשת", "שקית", "בשקית", "קג", "kg", "g", "יח", "ל", "ה",
+  "מסולסלת", "סלנובה", "אייסברג", "לאליק", "לובלו", "בשל", "בשלה", "סקרלוטה", "אורגני", "נקי", "מרעלים", "מהדרין",
 ];
+/** Dairy desserts named for their brand: "מילקי תות" is not a strawberry. */
+const DESSERT_BRANDS = wordSet(["מילקי", "דנונה", "יופלה", "מולר"]);
+/** Brands that sell only frozen food: their name says frozen. */
+const FROZEN_BRANDS = wordSet(["סנפרוסט"]);
 
 /** Sold only frozen: the name need not say so. */
 const FROZEN_ONLY = ["פיצה", "גלידה", "שלגון", "ארטיק", "קרטיב", "סורבה", "מלאווח", "מלוואח", "גחנון", "קרח", "בורקס"];
@@ -252,7 +257,7 @@ function factsOf(intent, name) {
     text,
     words: nameWords,
     fats: fatsIn(text),
-    forms: formsIn(nameWords),
+    forms: nameWords.some((w) => FROZEN_BRANDS.has(w)) ? [...new Set([...formsIn(nameWords), "frozen"])] : formsIn(nameWords),
     sameKind: matchesKind(intent.text, text),
     otherKind: statesOtherKind(intent.text, text),
     nounProblem: intent.noun ? nounProblem(intent, text) : null,
@@ -285,6 +290,10 @@ export function judge(intent, { ownName, names = [ownName], weighted = false, ba
   if (packing === "other") return reject("The name says another kind of oil.");
   if (packing === "unnamed") unconfirmed.push("No name of this product says which oil it is.");
 
+  // Apples are never potatoes: "תפוחי אדמה" is one word of its own.
+  if (/^תפוח/.test(intent.noun ?? "") && !intent.text.includes("תפוחי אדמה") && own.includes("תפוחי אדמה")) {
+    return reject("Potatoes, not apples.");
+  }
   if (plantMilk && hasAny(ownWords, ["מעד", "מעדן"].filter((w) => !askedFor(w)))) return reject("A dessert, not a drink.");
   const animal = intent.animals.find((a) => !allWords.some((w) => has(w, a)));
   if (animal) return reject(`Not for a ${animal}.`);
@@ -324,15 +333,24 @@ export function judge(intent, { ownName, names = [ownName], weighted = false, ba
     const wanted = (c) => intent.colours.some((x) => x === c || (same.includes(x) && same.includes(c)));
     const ownColours = coloursIn(ownWords);
     const stated = allWords.flatMap(coloursIn);
+    // Black coffee is Turkish coffee.
+    if (noun === "קפה" && allWords.some((name) => has(name, "טורקי"))) stated.push("שחור");
     if ((ownColours.length || stated.length) && !(ownColours.length ? ownColours : stated).some(wanted)) return reject("Another colour.");
     const plainWhite = WHITE_IS_PLAIN.has(noun) && intent.colours.every((c) => c === "לבנ");
     if (!stated.length && !plainWhite) unconfirmed.push("No name of this product says the colour asked for.");
   }
+  // "בבקבוק" says a bottle too.
+  const saysContainer = (kind) => allWords.some((name) => has(name, kind) || has(name.map((w) => w.replace(/^ב(?=..)/, "")), kind));
   for (const kind of intent.containers) {
-    // "בבקבוק" says a bottle too.
-    if (!allWords.some((name) => has(name, kind) || has(name.map((w) => w.replace(/^ב(?=..)/, "")), kind))) unconfirmed.push(`No name of this product says ${kind}.`);
+    if (saysContainer(kind)) continue;
+    if (CONTAINER_KINDS.some((k) => !intent.containers.includes(k) && saysContainer(k))) return reject("Another container.");
+    // A name that states no container is taken, after one that states the container asked for.
+    extra = true;
   }
-  if (HAS_DIET.has(noun) && !DIET.some(askedFor) && DIET.some((w) => ownWords.includes(unfinal(w)))) {
+  const hasDiet = HAS_DIET.has(noun);
+  const isDiet = (text) => DIET.some((w) => words(text).includes(unfinal(w))) || / (?:ללא|נטול) סוכר /.test(` ${text} `);
+  const asksDiet = hasDiet && isDiet(intent.text);
+  if (hasDiet && !asksDiet && isDiet(own)) {
     unconfirmed.push("A diet drink, which was not asked for.");
   }
   if (intent.brandOnly) {
@@ -348,10 +366,13 @@ export function judge(intent, { ownName, names = [ownName], weighted = false, ba
     if (q === "כלים" && /(?:^| )(?:אל ?סבון|מוצק|לתינוק)(?: |$)/.test(own)) return reject("Soap, not dish liquid.");
     if (q === BABY && intent.noun.startsWith("מגבונ") && /ניקוי|רצפה|משטח|כלליים|מטבח|אסלה/.test(own)) return reject("Cleaning wipes.");
     const same = SAME_QUALIFIER[q] ?? [q];
+    if (asksDiet && SAME_QUALIFIER[q] && all.some(isDiet)) continue;
+    if (q === "נוזלי" && noun === "סבונ" && all.some((n) => /(?:^| )אל ?סבון(?: |$)/.test(n))) continue;
     if (!allWords.some((w) => hasAny(w, same))) unconfirmed.push(`No name of this product says ${q}.`);
   }
 
   for (const { type, what } of intent.phrases) {
+    if (asksDiet && what === "סוכר" && all.some(isDiet)) continue;
     const marks = type === "דל" ? ["דל", "ללא", "נטול"] : ["ללא", "נטול"];
     if (!all.some((n) => marks.some((m) => ` ${n} `.includes(` ${m} ${what} `)))) unconfirmed.push(`No name of this product says ${type} ${what}.`);
   }
@@ -393,15 +414,15 @@ export function judge(intent, { ownName, names = [ownName], weighted = false, ba
     if (added || withMore) extra = true;
   }
 
-  // Fresh produce: the name starts with it, and what follows is a variety unless it says it was prepared.
+  // Fresh produce: any word that is not a known variety, colour, origin or packing leaves it only offered.
   if (intent.isProduce && intent.form === "fresh" && !weighted) {
-    const allowed = [...PRODUCE_EXTRAS, ...CONTAINERS, ...asked];
+    // Only lettuce is sold cut and still fresh.
+    const allowed = [...[...PRODUCE_EXTRAS, ...(noun === "חסה" ? ["חתוכה"] : []), ...CONTAINERS].map(unfinal), ...asked];
     const nounAt = indexOfWord(ownWords, words(intent.noun)[0]);
+    if (ownWords.slice(0, Math.max(nounAt, 0)).some((w) => DESSERT_BRANDS.has(w))) return reject(`Not ${intent.noun}.`);
     const unknown = (w) => !/\d/.test(w) && !has(allowed, w) && !BRAND_WORDS.has(w) && !COLOUR_RE.test(w) && indexOfWord([w], intent.noun) < 0;
-    const head = ownWords.slice(0, Math.max(nounAt, 0)).find(unknown);
-    const prepared = ownWords.find((w) => PREPARED.has(w) && !askedFor(w));
-    if (head || prepared) unconfirmed.push(`The name says more than fresh ${intent.noun} (${head ?? prepared}).`);
-    else if (ownWords.some(unknown)) extra = true;
+    const more = ownWords.find((w) => (PREPARED.has(w) && !askedFor(w)) || unknown(w));
+    if (more) unconfirmed.push(`The name says more than fresh ${intent.noun} (${more}).`);
   }
 
   const size = intent.size;

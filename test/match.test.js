@@ -48,7 +48,7 @@ test("the name of one can is not the size of the pack the feed counts", () => {
 
 test("one can's name keeps the pack total when the chain's row has no quantity", () => {
   const db = initDb(":memory:");
-  const rows = { shufersal: ["בירה 6*330 מל", 1980, "מיליליטר"], rami_levy: ["בירה 330 מל", 0, ""], victory: ["בירה 330 מל", 1, "יחידה"] };
+  const rows = { shufersal: ["בירה 6*330 מל", 1980, "מיליליטר"], rami_levy: ["בירה 330 מל", 0, ""] };
   for (const [chain, [name, quantity, unitQty]] of Object.entries(rows)) {
     const item = { barcode: "7290000004002", name, price: 40, unitQty, quantity };
     upsertChainPrices(db, { chain, storeId: "1", channel: "online", fileName: "t.xml", items: [item] });
@@ -57,6 +57,22 @@ test("one can's name keeps the pack total when the chain's row has no quantity",
     for (const mode of ["exact", "cheapest_alternative"]) {
       const { perChain } = compareBasket(db, [{ query }], { mode }).items[0];
       for (const chain of Object.keys(rows)) assert.equal(perChain[chain]?.baseSize, 1980, `${query} ${mode} ${chain}`);
+    }
+  }
+});
+
+test("a clear size with no quantity beats a pack that fewer names state", () => {
+  const db = initDb(":memory:");
+  const singles = ["shufersal", "rami_levy", "victory", "tiv_taam", "osher_ad", "yohananof", "hazi_hinam"];
+  for (const chain of [...singles, "carrefour"]) {
+    const name = chain === "carrefour" ? "מאגדת זוג משקה שקדים 2*1 ליטר" : "משקה שיבולת שועל 1 ל";
+    const item = { barcode: "7290110325619", name, price: 10, unitQty: "", quantity: 0 };
+    upsertChainPrices(db, { chain, storeId: "1", channel: "online", fileName: "t.xml", items: [item] });
+  }
+  for (const query of ["7290110325619", "משקה שיבולת שועל 1 ליטר"]) {
+    for (const mode of ["exact", "cheapest_alternative"]) {
+      const { perChain } = compareBasket(db, [{ query }], { mode }).items[0];
+      for (const chain of singles) assert.equal(perChain[chain]?.baseSize, 1000, `${query} ${mode} ${chain}`);
     }
   }
 });
