@@ -14,6 +14,7 @@ Unofficial. Not affiliated with any supermarket chain.
 - Reads Keshet's "ציפר N שח" as N ₪ off with a voucher. It is shown (`requiresVoucher`, or a `voucher` note) but never counted in totals, the cheapest chain or price history. Deals that need a coupon or a voucher are listed after ordinary ones.
 - Does not take a pickled product for a plain vegetable search while a fresh one matches.
 - Searches a chain's live online catalog for current price and stock.
+- Never swaps a named kind of oil, rice, milk, flour, coffee or tuna for another (olive oil is not canola, plain milk is cow milk), so the item may show as missing.
 - Reads your orders and delivery slots, and re-prices your last order across all chains.
 - Fills, edits and clears your online cart, books a delivery slot and opens a placed order for editing. These are off unless the server sets `GROCERY_ALLOW_WRITES=true`. It never pays: checkout is a link you open yourself.
 - Keeps a saved weekly list ("staples") and shows which items are on sale today. Each sync also records the price of staple products once a day (kept 180 days), to tell whether a sale is really low.

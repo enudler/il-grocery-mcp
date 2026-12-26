@@ -14,6 +14,7 @@ import {
   searchProducts,
   compareBasket,
   findCheaperAlternatives,
+  filterByKind,
   verifyCandidatesStock,
   findDeals,
   getUserStaples,
@@ -224,7 +225,7 @@ export async function findSameStoreAlternatives(db, chain, req, { store, limit =
   const cleaned = cleanQueryForTextSearch(baseText);
   const generic = cleaned ? stripBrands(cleaned) : "";
 
-  const runLive =
+  const search =
     liveSearch ??
     (async (q) => {
       if (chain === "rami_levy") return (await rl.searchRamiLevyCatalog(q, { store, limit: 8 })).items ?? [];
@@ -233,6 +234,7 @@ export async function findSameStoreAlternatives(db, chain, req, { store, limit =
       if (chain === "tiv_taam" || chain === "freshmarket") return (await sp.searchSelfpointCatalog(chain, q, { limit: 8 })).items ?? [];
       return [];
     });
+  const runLive = async (q) => filterByKind(rawQuery, filterByKind(baseText, await search(q)));
 
   const alternatives = [];
   const seen = new Set([rawQuery]);
@@ -995,7 +997,8 @@ export function createServer() {
             continue;
           }
           const res = await hh.searchHaziHinamOnline(req.query, { limit: 5, strict: true });
-          const match = res.items.find((x) => x.inStock === true) ?? res.items.find((x) => x.inStock !== false) ?? res.items[0];
+          const items = filterByKind(req.query, res.items);
+          const match = items.find((x) => x.inStock === true) ?? items.find((x) => x.inStock !== false) ?? items[0];
           if (!match?.id) {
             const { resolvedName, alternatives } = await findSameStoreAlternatives(db, chain, req);
             notFound.push({
@@ -1049,7 +1052,7 @@ export function createServer() {
             }
           } else {
             const res = await sp.searchSelfpointCatalog(chain, req.query, { limit: 10, strict: true });
-            match = sp.pickBestSelfpointMatch(req.query, res.items, { isBarcode: false });
+            match = sp.pickBestSelfpointMatch(req.query, filterByKind(req.query, res.items), { isBarcode: false });
           }
           if (!match?.id) {
             const { resolvedName, alternatives } = await findSameStoreAlternatives(db, chain, req);
@@ -1084,7 +1087,8 @@ export function createServer() {
           continue;
         }
         const res = await sh.searchShufersalOnline(req.query, { limit: 5 });
-        const match = res.items.find((x) => x.inStock === true) ?? res.items.find((x) => x.inStock !== false) ?? res.items[0];
+        const found = filterByKind(req.query, res.items);
+        const match = found.find((x) => x.inStock === true) ?? found.find((x) => x.inStock !== false) ?? found[0];
         if (!match?.code) {
           const { resolvedName, alternatives } = await findSameStoreAlternatives(db, chain, req);
           notFound.push({
@@ -1400,13 +1404,17 @@ export function createServer() {
       branchId: z.number().int().optional().describe("Optional Tiv Taam / Freshmarket branch ID"),
       limit: z.number().int().min(1).max(50).default(15),
     },
-    wrap(({ chain, query, store, branchId, limit }) => {
-      if (chain === "rami_levy") return rl.searchRamiLevyCatalog(query, { store, limit });
-      if (chain === "shufersal") return sh.searchShufersalOnline(query, { limit });
-      if (chain === "hazi_hinam") return hh.searchHaziHinamOnline(query, { limit });
-      if (chain === "victory") return vic.searchVictoryOnline(query, { limit });
-      if (chain === "wolt_market") return wolt.searchWoltMarket(query, { venueSlug: store, limit });
-      return sp.searchSelfpointCatalog(chain, query, { branchId, limit });
+    wrap(async ({ chain, query, store, branchId, limit }) => {
+      const search = () => {
+        if (chain === "rami_levy") return rl.searchRamiLevyCatalog(query, { store, limit });
+        if (chain === "shufersal") return sh.searchShufersalOnline(query, { limit });
+        if (chain === "hazi_hinam") return hh.searchHaziHinamOnline(query, { limit });
+        if (chain === "victory") return vic.searchVictoryOnline(query, { limit });
+        if (chain === "wolt_market") return wolt.searchWoltMarket(query, { venueSlug: store, limit });
+        return sp.searchSelfpointCatalog(chain, query, { branchId, limit });
+      };
+      const res = await search();
+      return Array.isArray(res?.items) ? { ...res, items: filterByKind(query, res.items) } : res;
     }),
   );
 
