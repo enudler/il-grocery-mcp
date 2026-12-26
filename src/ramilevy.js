@@ -1,5 +1,5 @@
 import { getUserSession, getConnectLink, getSessionId } from "./session.js";
-import { detectProteinFamily, normalizeText } from "./db.js";
+import { detectProteinFamily, filterByKind, normalizeText } from "./db.js";
 
 const CATALOG_URL = "https://www.rami-levy.co.il/api/catalog";
 const ITEMS_URL = "https://www.rami-levy.co.il/api/items";
@@ -212,7 +212,8 @@ export function filterAndRankRamiLevyLiveItems(query, items = []) {
   const coreTokens = qTokens.filter((t) => !RL_SOFT_STOPWORDS.has(t));
   const effectiveCore = coreTokens.length ? coreTokens : qTokens;
 
-  const filtered = items.filter((it) => {
+  // Another kind of product is never a fallback: an empty result is the right answer.
+  const filtered = filterByKind(q, items).filter((it) => {
     if (qProtein) {
       const candProt = detectProteinFamily(it.name || "");
       if (candProt && candProt !== qProtein) return false;
