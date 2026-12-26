@@ -306,6 +306,26 @@ const limitValue = (raw) => {
   return n > 0 && Number.isFinite(n) ? n : 0;
 };
 
+// Text forms of a minimum purchase. The number must be complete and must not be a size or a percentage.
+const AMOUNT = `₪?\\s*(\\d+(?:\\.\\d+)?)(?!\\.?\\d)(?!\\s*(?:גר|ג'|מל|מ"ל|ל'|ליטר|ק"ג|קג|קילו|יח|%))`;
+const MIN_PURCHASE_TEXT_RES = [
+  `מעל\\s*${AMOUNT}`,
+  `(?<![א-ת])מות[-\\s]\\s*${AMOUNT}`,
+  `בקניי?ה\\s+מ[-\\s]?\\s*${AMOUNT}`,
+  `(?<!\\S)מ[-\\s]?\\s*${AMOUNT}\\s*(?:ש(?:["״'׳]{0,2}ח)?|₪)(?![א-ת])`,
+].map((source) => new RegExp(source, "g"));
+const MIN_PURCHASE_TEXT_FLOOR = 30;
+
+function minPurchaseFromText(description) {
+  for (const re of MIN_PURCHASE_TEXT_RES) {
+    for (const m of description.matchAll(re)) {
+      const amount = parseFloat(m[1]);
+      if (amount >= MIN_PURCHASE_TEXT_FLOOR) return amount;
+    }
+  }
+  return 0;
+}
+
 /** Parse standard Israeli PromoFull XML (supports both <PromotionItem> and <Item>). */
 export function parsePromoXml(xml, now = new Date()) {
   const promos = [];
@@ -347,7 +367,6 @@ export function parsePromoXml(xml, now = new Date()) {
 
     const clubIds = [...headerBlock.matchAll(/<ClubID>([\s\S]*?)<\/ClubID>/gi)].map((x) => unescapeXml(x[1]).trim());
     const clubOnly = clubIds.length > 0 && !clubIds.some((c) => c === "" || c === "0" || /^0\s*-/.test(c)) ? 1 : 0;
-    const rewardType = parseInt(tagVal(headerBlock, "RewardType"), 10) || 0;
     let minPurchaseAmt =
       parseFloat(
         tagVal(headerBlock, "MinimumOrderAmount") ||
@@ -356,13 +375,13 @@ export function parsePromoXml(xml, now = new Date()) {
           tagVal(headerBlock, "MinPurchaseAmt") ||
           tagVal(headerBlock, "MinimumOrderAmnt"),
       ) || 0;
-    if (!(minPurchaseAmt > 0) && description) {
-      const descMin = description.match(/(?:בקניי?ה\s+)?מעל\s*₪?\s*(\d+(?:\.\d+)?)(?!\s*(?:גר|ג'|מל|מ"ל|ל'|ליטר|ק"ג|יח|%))/);
-      if (descMin) {
-        const parsed = parseFloat(descMin[1]);
-        if (parsed >= 30) minPurchaseAmt = parsed;
-      }
-    }
+    if (!(minPurchaseAmt > 0)) minPurchaseAmt = minPurchaseFromText(description);
+    // A group's own minimum purchase applies to its items only, and comes before the promotion's.
+    const groups = [...block.matchAll(/<Group>([\s\S]*?)<\/Group>/gi)].map((g) => ({
+      start: g.index,
+      end: g.index + g[0].length,
+      minPurchaseAmt: parseFloat(tagVal(g[1], "MinPurchaseAmount")) || 0,
+    }));
 
     const pMinQty = parseFloat(tagVal(headerBlock, "MinQty") || tagVal(headerBlock, "MinNoOfItemOffered") || tagVal(headerBlock, "MinNoOfItemOfered")) || 1;
     const pDiscPrice = parseFloat(tagVal(headerBlock, "DiscountedPrice")) || 0;
@@ -374,12 +393,15 @@ export function parsePromoXml(xml, now = new Date()) {
       const ib = im[1];
       const barcode = tagVal(ib, "ItemCode");
       if (!barcode) continue;
+      const groupMin = groups.find((g) => im.index > g.start && im.index < g.end)?.minPurchaseAmt ?? 0;
       let minQty = parseFloat(tagVal(ib, "MinQty") || tagVal(ib, "MinNoOfItemOffered") || tagVal(ib, "MinNoOfItemOfered")) || pMinQty;
       if (minQty < 2 && /(?:ה?שני|ה-?2)\s*(?:ב-?\s*\d|מתנה|חינם)/.test(description)) minQty = 2;
       const discountedPrice = parseFloat(tagVal(ib, "DiscountedPrice")) || pDiscPrice;
       const discountedPricePerMida = parseFloat(tagVal(ib, "DiscountedPricePerMida")) || pDiscMida;
       let discountRate = parseFloat(tagVal(ib, "DiscountRate")) || pDiscRate;
       if (discountRate > 100 && discountRate <= 10000) discountRate /= 100;
+      // The files put RewardType on each item; the header is the fallback.
+      const rewardType = parseInt(tagVal(ib, "RewardType") || tagVal(headerBlock, "RewardType"), 10) || 0;
       const isGiftOrComp = /פיצוי|במתנה|קופון\s+מתנה/.test(description) && !/1\s*\+\s*1|אחד\s*\+\s*אחד|השני|ה-?2/.test(description);
       const isOnePlusOne = !isGiftOrComp && minQty === 2 && /1\s*\+\s*1|אחד\s*\+\s*אחד|מתנה|חינם/.test(description);
       if (!(discountedPrice > 0) && !(discountedPricePerMida > 0) && !(discountRate > 0 && discountRate <= 100) && !isOnePlusOne) continue;
@@ -394,7 +416,7 @@ export function parsePromoXml(xml, now = new Date()) {
         rewardType,
         clubOnly,
         isCoupon,
-        minPurchaseAmt,
+        minPurchaseAmt: groupMin > 0 ? groupMin : minPurchaseAmt,
         endDate,
         startAt,
         days: days ?? "",
