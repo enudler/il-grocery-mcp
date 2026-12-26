@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { parsePromoXml } from "../src/feeds.js";
 import { extractQuerySize, normalizeUnit } from "../src/db.js";
 
 test("pack sizes: a space is not times, and a stated total is not multiplied again", () => {
@@ -41,4 +42,25 @@ test("pack sizes: a space is not times, and a stated total is not multiplied aga
     assert.equal(normalizeUnit({ name, price: 10, quantity, unit_qty }).baseSize, size, name);
   }
   assert.equal(extractQuerySize("מלפפון 7-9 560 גרם").isMultipack, false);
+});
+
+const xmlPromo = (description, groups = [""], header = "") =>
+  `<Root><Promotions><Promotion><PromotionID>1</PromotionID><PromotionDescription>${description}</PromotionDescription>${header}<Groups>${groups
+    .map(
+      (min, i) => `<Group>${min === null ? "" : `<MinPurchaseAmount>${min}</MinPurchaseAmount>`}<PromotionItems><PromotionItem>
+      <ItemCode>729000000000${i}</ItemCode><DiscountedPrice>29.90</DiscountedPrice></PromotionItem></PromotionItems></Group>`,
+    )
+    .join("")}</Groups></Promotion></Promotions></Root>`;
+const minimums = (...args) => parsePromoXml(xmlPromo(...args)).map((p) => p.minPurchaseAmt);
+
+test("minimum purchase comes from the item's group, then the header, then the text", () => {
+  for (const text of ["מעל 150", "בקניה מעל ₪150", "מות-150", "מות 150", "בקניה מ 150", "בקנייה מ-150", "מ-150 ש", "מ 150 שח", 'מ-150 ש"ח', "מ-150 ₪", "מעל 150."]) {
+    assert.deepEqual(minimums(`תמל ב 29.90 ${text}`), [150], text);
+  }
+  for (const text of ["מעל 1000 גרם", "מ-100 שקיות", '250 מ"ל', "39.90מו9", "מותג 150", "מות-20"]) {
+    assert.deepEqual(minimums(`מבצע ${text}`), [0], text);
+  }
+  assert.deepEqual(minimums("מבצע מות-150", ["100.00", "200"]), [100, 200]);
+  assert.deepEqual(minimums("מבצע", ["0.00", "", null]), [0, 0, 0]);
+  assert.deepEqual(minimums("מבצע מות-150", ["0.00"], "<MinPurchaseAmnt>80</MinPurchaseAmnt>"), [80]);
 });
