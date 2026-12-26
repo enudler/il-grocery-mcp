@@ -134,3 +134,13 @@ test("cheaper alternatives are the same food, and an offered item enters no tota
   assert.equal(cmp.chains[0].total, 0);
   assert.equal(cmp.chains[0].matched, 0);
 });
+
+test("gender and number forms of the accepted produce words stay fresh produce", () => {
+  const produce = { baseKind: "unit", baseSize: 1 };
+  for (const word of ["שטופה", "שטופים", "נקייה", "נקיה", "נקיים", "ערבית", "מסולסל", "אורגנית", "אורגניים"]) {
+    assert.equal(verdict("חסה", `חסה ${word}`, produce), "ok", word);
+  }
+  // A short cut end is forgiven after lettuce only, and "על האש" is not one.
+  assert.equal(verdict("חציל", "חציל במ", produce), "unconfirmed");
+  assert.equal(verdict("חסה", "חסה על", produce), "unconfirmed");
+});

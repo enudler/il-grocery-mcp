@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { canonText, judge, parseIntent, wordForms } from "./match.js";
+import { canonText, judge, parseIntent, wordForms, startsWithNoun } from "./match.js";
 
 export const DATA_DIR = process.env.GROCERY_DATA_DIR || path.join(os.homedir(), ".il-grocery-mcp");
 const DB_PATH = path.join(DATA_DIR, "prices.sqlite");
@@ -3150,7 +3150,7 @@ export function compareBasket(
     const isFreshProduceItem = ((isPlainProduceQuery && intent.isProduce) || FRESH_PRODUCE_RE.test(genericSource || "")) && !sourceIsProcessed && !isSpiceQuery && !reqProtein && !wantsFreshHerb;
     const blockPercentOnSwap = (isFreshProduceItem || (isBarcodeReq && Boolean(genericSource))) && !/\d+(?:\.\d+)?\s*%/.test(genericSource || effectiveQuery);
 
-    const isCategoryCompatible = (cand, chainKey = null) => {
+    const isCategoryCompatible = (cand, chainKey = null, { offerOnly = false } = {}) => {
       if (isBarcodeReq && cand.barcode === rawQuery) return true;
       if (chainSpecificPlu) return false;
       // A synonym ("רדיד אלומיניום" for "נייר כסף") shares no word with the query until written the same way.
@@ -3180,7 +3180,8 @@ export function compareBasket(
       // Sugar-free / Zero / Diet lock: never substitute regular sugary cola (e.g. RC Cola) for Coke Zero / Diet
       if (reqWantsZeroDiet && !cand.isZeroOrDiet && !ZERO_DIET_RE.test(candNorm)) return false;
       if (isFreshProduceItem) {
-        if (cand.baseKind !== "weight") return false;
+        // Lettuce sold per unit is offered when unsure of it, never silently dropped.
+        if (cand.baseKind !== "weight" && !offerOnly) return false;
         if (PRODUCE_PROCESSED_RE.test(cand.name || "") || DAIRY_JAM_CIDER_RE.test(cand.name || "")) return false;
       }
       if (blockPercentOnSwap && /\d+(?:\.\d+)?\s*%/.test(cand.name || "")) return false;
@@ -3515,7 +3516,7 @@ export function compareBasket(
     }
     const notPicked = {};
     for (const c of chains) {
-      if (!perChain[c]) notPicked[c] = whyNotPicked([...(seen.get(c)?.values() ?? [])].filter((x) => isCategoryCompatible(x.cand, c)), c, seen.has(c));
+      if (!perChain[c]) notPicked[c] = whyNotPicked([...(seen.get(c)?.values() ?? [])].filter((x) => isCategoryCompatible(x.cand, c, { offerOnly: x.verdict === "unconfirmed" && startsWithNoun(intent, x.cand.name) })), c, seen.has(c));
     }
     const rowObj = {
       query: req.name || req.query,

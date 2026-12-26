@@ -120,7 +120,12 @@ const PRODUCE_EXTRAS = [
   "ארוזים", "טרי", "טריה", "טרייה", "טריים", "מובחר", "שטוף", "ללא", "חרצנים", "אורך", "קטן", "גדול", "ערבי",
   "ישראלי", "תוצרת", "הארץ", "מיני", "לבבות", "במשקל", "מארז", "רשת", "שקית", "בשקית", "קג", "kg", "g", "יח", "ל", "ה",
   "מסולסלת", "סלנובה", "אייסברג", "לאליק", "לובלו", "בשל", "בשלה", "סקרלוטה", "אורגני", "נקי", "מרעלים", "מהדרין",
+  "שטופה", "שטופים", "נקייה", "נקיה", "נקיים", "ערבית", "מסולסל", "אורגנית", "אורגניים",
 ];
+/** Canned goods: beside a fruit or vegetable these brands mean a can, though they are known words elsewhere. */
+const CANNED_BRANDS = wordSet(["מוטי", "mutti", "יכין"]);
+/** Chains cut names at a fixed length: after lettuce, such a short end is a cut brand or word, unless it starts "על האש" or "עם". */
+const isCutEnd = (w) => w.length <= 3 && !wordSet(["על", "עם"]).has(w);
 /** Dairy desserts named for their brand: "מילקי תות" is not a strawberry. */
 const DESSERT_BRANDS = wordSet(["מילקי", "דנונה", "יופלה", "מולר"]);
 /** Brands that sell only frozen food: their name says frozen. */
@@ -231,6 +236,9 @@ export function parseIntent(query) {
   const brandOnly = !noun && content.length > 0;
   return { facts: new Map(), text, noun, brandOnly, colours, animals, containers, specials, required, headWords, qualifiers, phrases, fats: fatsIn(text), form, isProduce, size, ordinary, allowWords };
 }
+
+/** The name starts with the noun: "אבטיח אישי", not "הריבו אבטיח". */
+export const startsWithNoun = (intent, name) => Boolean(intent.noun) && indexOfWord(words(canonText(name)).slice(0, 1), words(intent.noun)[0]) === 0;
 
 /** Why `name` cannot be the noun asked for, or null. */
 function nounProblem(intent, name) {
@@ -421,7 +429,10 @@ export function judge(intent, { ownName, names = [ownName], weighted = false, ba
     const nounAt = indexOfWord(ownWords, words(intent.noun)[0]);
     if (ownWords.slice(0, Math.max(nounAt, 0)).some((w) => DESSERT_BRANDS.has(w))) return reject(`Not ${intent.noun}.`);
     const unknown = (w) => !/\d/.test(w) && !has(allowed, w) && !BRAND_WORDS.has(w) && !COLOUR_RE.test(w) && indexOfWord([w], intent.noun) < 0;
-    const more = ownWords.find((w) => (PREPARED.has(w) && !askedFor(w)) || unknown(w));
+    const more = ownWords.find((w, i) => {
+      if ((PREPARED.has(w) || CANNED_BRANDS.has(w)) && !askedFor(w)) return true;
+      return unknown(w) && !(noun === "חסה" && i === ownWords.length - 1 && isCutEnd(w));
+    });
     if (more) unconfirmed.push(`The name says more than fresh ${intent.noun} (${more}).`);
   }
 
