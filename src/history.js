@@ -6,6 +6,7 @@ import {
   computeBestLineTotal,
   normalizePromo,
   getPromosForBarcodes,
+  parsePayFor,
   getIsraelDateTimeIso,
   isUniversalBarcode,
   isShortPlu,
@@ -80,8 +81,14 @@ function publicPromoPrice(row, promos, now) {
   let best = null;
   for (const promo of promos) {
     const normalized = normalizePromo(promo, { price: row.price });
-    const qty = Math.max(1, normalized.minQty);
-    const result = computeBestLineTotal(row.price, qty, [normalized], { regularUnitMeasurePrice: row.unit_price, now });
+    const payFor = parsePayFor(normalized.description);
+    // A weight offer is priced per kg bought; a count offer needs its whole set.
+    const qty = Math.max(1, payFor ? payFor.buy : normalized.minQty);
+    const result = computeBestLineTotal(row.price, qty, [normalized], {
+      regularUnitMeasurePrice: row.unit_price,
+      weighted: Boolean(row.is_weighted),
+      now,
+    });
     const unit = round2(result.lineTotal / qty);
     if (!result.appliedPromo || !(unit < row.price && unit > row.price * 0.05)) continue;
     if (!best || unit < best.price) best = { price: unit, minQty: qty };
@@ -95,7 +102,7 @@ function writeRows(db, chain, exactBarcodes, now) {
   const day = israelDay(new Date(meta.syncedAt));
   const tracked = db.prepare("SELECT DISTINCT barcode FROM staple_tracked WHERE chain = ?").all(chain);
   const barcodes = [...new Set([...exactBarcodes, ...tracked.map((r) => r.barcode)])];
-  const select = db.prepare("SELECT store_id, price, unit_price FROM prices WHERE chain = ? AND barcode = ?");
+  const select = db.prepare("SELECT store_id, price, unit_price, is_weighted FROM prices WHERE chain = ? AND barcode = ?");
   const upsert = db.prepare(`
     INSERT INTO price_history (chain, barcode, day, store_id, regular_price, promo_price, promo_min_qty)
     VALUES (?, ?, ?, ?, ?, ?, ?)

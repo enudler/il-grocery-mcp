@@ -1,7 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { parsePromoXml } from "../src/feeds.js";
-import { extractQuerySize, normalizeUnit } from "../src/db.js";
+import {
+  compareBasket,
+  computeBestLineTotal,
+  extractQuerySize,
+  findCheaperAlternatives,
+  findDeals,
+  initDb,
+  isDummyPromoSku,
+  normalizeUnit,
+  parsePayFor,
+  searchProducts,
+  upsertChainPrices,
+  upsertChainPromos,
+} from "../src/db.js";
+import { recordStapleHistory } from "../src/history.js";
 
 test("pack sizes: a space is not times, and a stated total is not multiplied again", () => {
   const cases = [
@@ -63,4 +77,139 @@ test("minimum purchase comes from the item's group, then the header, then the te
   assert.deepEqual(minimums("מבצע מות-150", ["100.00", "200"]), [100, 200]);
   assert.deepEqual(minimums("מבצע", ["0.00", "", null]), [0, 0, 0]);
   assert.deepEqual(minimums("מבצע מות-150", ["0.00"], "<MinPurchaseAmnt>80</MinPurchaseAmnt>"), [80]);
+});
+
+const line = (price, qty, promo, options = {}) =>
+  computeBestLineTotal(price, qty, [{ minQty: 1, description: "מבצע", ...promo }], options);
+const payLess = { description: "קנה 400 גרם שלם 300 גרם", discountedPrice: 0.01 };
+
+test("buy 400 g, pay for 300 g is worked out from the text", () => {
+  for (const [qty, expected] of [[0.3, 3], [0.4, 3], [1, 8], [1.2, 9]]) {
+    assert.equal(line(10, qty, payLess, { weighted: true }).lineTotal, expected, `${qty} kg`);
+  }
+  assert.equal(line(10, 1, { ...payLess, redemptionLimit: 1 }, { weighted: true }).lineTotal, 9);
+  assert.equal(line(10, 1, { ...payLess, minQty: 0.01 }, { weighted: true }).appliedPromo.discountedPrice, 8);
+  const three = { description: "3 במחיר 2", minQty: 3, discountedPrice: 0.01 };
+  assert.deepEqual([2, 3, 7].map((q) => line(10, q, three).lineTotal), [20, 20, 50]);
+  assert.equal(line(10, 3, three).appliedPromo.discountedPrice, 20);
+  const packaged = line(10, 1, payLess);
+  assert.equal(packaged.lineTotal, 10);
+  assert.equal(packaged.promoNote.reason, "unreadable_price");
+
+  assert.deepEqual(parsePayFor('קנה 1 ק"ג ושלם רק על 750 גר\''), { buy: 1, pay: 0.75, kind: "weight" });
+  assert.deepEqual(parsePayFor("400 גרם במחיר של 300 גרם"), { buy: 0.4, pay: 0.3, kind: "weight" });
+  assert.deepEqual(parsePayFor("קנה 3 יח' שלם עבור 2"), { buy: 3, pay: 2, kind: "units" });
+  for (const text of ["3 ב 10", "2 ב 4.90", '400 גרם במחיר 10 ש"ח', "קנה 1 קילו שלם 30", "3 במחיר 20 ₪"]) {
+    assert.equal(parsePayFor(text), null, text);
+  }
+});
+
+test("placeholder and doubtful prices are left out, with a note", () => {
+  for (const minQty of [1, 2]) {
+    const r = line(10, 3, { minQty, discountedPrice: 0.01 });
+    assert.equal(r.lineTotal, 30);
+    assert.equal(r.appliedPromo, null);
+    assert.equal(r.stockUpTip, undefined);
+    assert.equal(r.promoNote.reason, "unreadable_price");
+  }
+  const onePlusOne = line(10, 2, { description: "1+1", minQty: 2, discountedPrice: 0.01, discountRate: 99.9 });
+  assert.equal(onePlusOne.lineTotal, 10);
+  assert.equal(onePlusOne.appliedPromo.discountedPrice, 10);
+  assert.equal(line(10, 2, { description: "השני ב-50%", minQty: 2, discountedPrice: 0.01 }).lineTotal, 15);
+  assert.equal(line(10, 2, { description: "השני מתנה", minQty: 2, discountedPrice: 0.01 }).lineTotal, 10);
+  assert.equal(line(10, 2, { description: "השני ב 5", discountedPrice: 0.01 }).promoNote.reason, "unreadable_price");
+  const perMida = line(10, 1, { discountedPricePerMida: 0.01 }, { regularUnitMeasurePrice: 5 });
+  assert.equal(perMida.lineTotal, 10);
+  assert.equal(perMida.promoNote.reason, "unreadable_price");
+
+  for (const discountedPrice of [5.01, 4.01]) {
+    const r = line(19.9, 1, { discountedPrice });
+    assert.equal(r.lineTotal, 19.9);
+    assert.equal(r.promoNote.reason, "doubtful_price");
+  }
+  const conditional = { discountedPrice: 5.01, minPurchaseAmt: 100 };
+  assert.equal(line(19.9, 1, conditional, { basketSubtotal: 99 }).promoNote.reason, "min_purchase");
+  assert.equal(line(19.9, 1, conditional, { basketSubtotal: 100 }).lineTotal, 5.01);
+  assert.equal(line(5.8, 1, { discountedPrice: 4.9 }).lineTotal, 4.9);
+  assert.equal(line(19.9, 1, { discountedPrice: 19.01 }).lineTotal, 19.01);
+
+  assert.equal(isDummyPromoSku({ barcode: "7290000000001", name: "מוצר", price: 0.01 }), true);
+  assert.equal(isDummyPromoSku({ barcode: "7290000000001", name: "שקית", price: 0.1 }), false);
+});
+
+test("promotions that were already right stay right", () => {
+  assert.equal(line(2.9, 2, { description: "2 ב 4.90", minQty: 2, discountedPrice: 4.9 }).lineTotal, 4.9);
+  assert.equal(line(20, 1.5, { discountedPrice: 15, minQty: 0.01 }, { weighted: true }).lineTotal, 22.5);
+  assert.equal(line(10, 2, { description: "1+1", minQty: 2 }).lineTotal, 10);
+  assert.deepEqual(computeBestLineTotal(10, 2, []), { regularTotal: 20, lineTotal: 20, appliedPromo: null });
+});
+
+const formula = { barcode: "7290000000017", name: "תמל לתינוק 700 גרם", price: 64.9, quantity: 700, unitQty: "גרם" };
+const filler = { barcode: "7290000000024", name: "שמן זית 750 מל", price: 50, quantity: 750, unitQty: 'מ"ל' };
+const cucumber = { barcode: "101", name: "מלפפון", price: 10, isWeighted: 1, unitQty: 'ק"ג' };
+const coffee = { barcode: "7290000000031", name: "קפה נמס 200 גרם", price: 19.9, quantity: 200, unitQty: "גרם" };
+
+function shop() {
+  const db = initDb(":memory:");
+  for (const chain of ["shufersal", "rami_levy"]) {
+    upsertChainPrices(db, {
+      chain,
+      storeId: "1",
+      fileName: "f.gz",
+      channel: "online",
+      priceSource: "online_xml",
+      items: [formula, filler, coffee, { ...cucumber, price: chain === "shufersal" ? 10 : 9 }],
+    });
+  }
+  const base = { minQty: 1, discountedPrice: 0 };
+  upsertChainPromos(db, {
+    chain: "shufersal",
+    promos: [
+      { ...base, ...payLess, promoId: "p", barcode: "101" },
+      { ...base, promoId: "f", barcode: formula.barcode, description: "תמל ב 29.90 מות-150", discountedPrice: 29.9, minPurchaseAmt: 150 },
+      { ...base, promoId: "c", barcode: coffee.barcode, description: "קפה 5 שח", discountedPrice: 5.01 },
+    ],
+  });
+  return db;
+}
+
+test("a minimum purchase counts only when the basket reaches it", () => {
+  const db = shop();
+  const small = compareBasket(db, [{ query: formula.barcode, quantity: 1 }]).items[0].perChain.shufersal;
+  assert.equal(small.lineTotal, 64.9);
+  assert.equal(small.promoNote.reason, "min_purchase");
+  assert.equal(small.promoNote.minPurchaseAmt, 150);
+  const big = compareBasket(db, [{ query: formula.barcode, quantity: 1 }, { query: filler.barcode, quantity: 2 }]);
+  assert.equal(big.items[0].perChain.shufersal.lineTotal, 29.9);
+  assert.equal(big.items[0].perChain.shufersal.promoNote, undefined);
+});
+
+test("search, comparison, alternatives, deals and history ignore prices that cannot be real", async () => {
+  const db = shop();
+  const [hit] = searchProducts(db, coffee.barcode);
+  assert.equal(hit.cheapestPrice, 19.9);
+  assert.equal(hit.prices.shufersal.promos[0].priceNote, "doubtful_price");
+  assert.equal(hit.prices.shufersal.promos[0].discountedPrice, 5.01);
+
+  const comp = compareBasket(db, [{ query: "מלפפון", quantity: 1 }]);
+  assert.equal(comp.items[0].perChain.shufersal.lineTotal, 8);
+  assert.equal(comp.cheapestChain, "shufersal");
+  // Without the weight offer's text, the 0.01 row decides nothing.
+  upsertChainPromos(db, { chain: "shufersal", promos: [{ promoId: "p", barcode: "101", description: "מבצע", minQty: 1, discountedPrice: 0.01 }] });
+  const plain = compareBasket(db, [{ query: "מלפפון", quantity: 1 }]);
+  assert.equal(plain.items[0].perChain.shufersal.lineTotal, 10);
+  assert.equal(plain.items[0].perChain.shufersal.promoNote.reason, "unreadable_price");
+  assert.equal(plain.cheapestChain, "rami_levy");
+  assert.equal(findCheaperAlternatives(db, "101", { chain: "shufersal" }).reference.promoNote.reason, "unreadable_price");
+  assert.deepEqual(findDeals(db), []);
+
+  upsertChainPromos(db, { chain: "shufersal", promos: [{ ...payLess, promoId: "p", barcode: "101", minQty: 1 }] });
+  const [deal] = findDeals(db);
+  assert.deepEqual([deal.minQty, deal.promoTotal, deal.discountPercent], [0.4, 3, 25]);
+
+  db.prepare("UPDATE sync_meta SET history_ready = 1").run();
+  upsertChainPromos(db, { chain: "rami_levy", promos: [{ promoId: "c", barcode: coffee.barcode, description: "קפה 4 שח", minQty: 1, discountedPrice: 4.01 }] });
+  db.prepare("INSERT INTO user_staples (user_key, query, quantity, updated_at) VALUES ('u', ?, 1, '')").run(coffee.barcode);
+  await recordStapleHistory(db, ["rami_levy"]);
+  assert.equal(db.prepare("SELECT promo_price AS p FROM price_history WHERE chain = 'rami_levy'").get().p, null);
 });

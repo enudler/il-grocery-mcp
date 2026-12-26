@@ -191,7 +191,7 @@ const expandPhraseSynonyms = (text) => {
 
 export function isDummyPromoSku({ barcode, name, price }) {
   const p = Number(price) || 0;
-  if (p <= 0) return true;
+  if (p < 0.1) return true; // placeholder prices; a 0.10 bag is real
   if (p <= 0.5 && (/^99\d{4,6}$/.test(String(barcode || "")) || /(?:ב-?\s*)?\d+(?:\.\d+)?\s*ש"?ח/.test(String(name || "")))) {
     return true;
   }
@@ -1121,15 +1121,96 @@ export function normalizeUnit(row) {
   };
 }
 
+const PLACEHOLDER_MAX = 0.1;
+const isPlaceholderPrice = (price) => price > 0 && price <= PLACEHOLDER_MAX;
+const ONE_PLUS_ONE_RE = /1\s*\+\s*1|אחד\s*\+\s*אחד/;
+const SECOND_ITEM_RE = /(?:ה?שני|ה-?2)\s*(?:ב-?\s*\d|מתנה|חינם)/;
+
+/** The discount rate the text itself states (0 for 1+1), or null when it states no computable rule. */
+function textRuleRate(desc) {
+  const pct = desc.match(/(?:ה?שני|ה-?2)\s*ב-?\s*(\d{1,3})\s*%/);
+  if (pct && pct[1] > 0 && pct[1] <= 100) return parseFloat(pct[1]);
+  if (/(?:ה?שני|ה-?2)\s*(?:מתנה|חינם)/.test(desc)) return 100;
+  return ONE_PLUS_ONE_RE.test(desc) ? 0 : null;
+}
+
+const PAY_UNIT = `(ק["״]?ג|קילו(?:גרם)?|גרם|גר['׳]?|ג['׳]|יחידות|יח['׳]?)(?![א-ת])`;
+const NOT_A_PRICE = `(?!\\.?\\d)(?!\\s*(?:ש["״'׳]{0,2}ח|₪|ש(?![א-ת])))`;
+const BUY_PAY_RE = new RegExp(
+  `קנה\\s+${SIZE_NUM}\\s*(?:${PAY_UNIT})?[\\s,]*ו?שלם\\s+(?:רק\\s+)?(?:(?:על|עבור)\\s+|ל-?\\s*)?${SIZE_NUM}${NOT_A_PRICE}(?:\\s*${PAY_UNIT})?`,
+);
+const FOR_PRICE_OF_RE = new RegExp(
+  `(?<![\\d.])${SIZE_NUM}\\s*${PAY_UNIT}\\s*ב?מחיר\\s+(?:של\\s+)?${SIZE_NUM}${NOT_A_PRICE}(?:\\s*${PAY_UNIT})?`,
+);
+const COUNT_FOR_PRICE_OF_RE = new RegExp(`(?<![\\d.])(\\d+)()\\s+במחיר\\s+(?:של\\s+)?(\\d+)${NOT_A_PRICE}()`);
+
+/** "Buy X, pay for Y" from the promotion text, as `{ buy, pay, kind }` (weights in kg), or null. */
+export function parsePayFor(description) {
+  const desc = String(description || "");
+  const m = desc.match(BUY_PAY_RE) ?? desc.match(FOR_PRICE_OF_RE) ?? desc.match(COUNT_FOR_PRICE_OF_RE);
+  if (!m) return null;
+  const [, x, xUnit, y, yUnit] = m;
+  const isWeight = (u) => Boolean(u) && !u.startsWith("יח");
+  const kind = isWeight(xUnit) || isWeight(yUnit) ? "weight" : "units";
+  let buy = Number(x);
+  let pay = Number(y);
+  if (kind === "weight") {
+    if ((xUnit && !isWeight(xUnit)) || (yUnit && !isWeight(yUnit))) return null;
+    const kg = (n, unit) => (/^ק/.test(unit) ? n : n / 1000);
+    // A bare Y is grams; a small one is more likely a price.
+    if (!yUnit && pay < 50) return null;
+    buy = kg(buy, xUnit || yUnit);
+    pay = kg(pay, yUnit || "גרם");
+  } else if (!Number.isInteger(buy) || !Number.isInteger(pay) || (!xUnit && !yUnit && buy > 10)) {
+    return null;
+  }
+  return pay > 0 && pay < buy ? { buy, pay, kind } : null;
+}
+
+/** Why a promotion's price cannot be used ("unreadable_price" or "doubtful_price"), or null. */
+export function promoProblem(promo, { unitPrice, weighted = false }) {
+  const desc = String(promo.description || "");
+  const payFor = parsePayFor(desc);
+  // A weight offer cannot be worked out for a packaged item; otherwise the text alone decides.
+  if (payFor) return payFor.kind === "weight" && !weighted ? "unreadable_price" : null;
+  const price = promo.discountedPrice;
+  if (isPlaceholderPrice(price) && textRuleRate(desc) === null) return "unreadable_price";
+  // An x.01 price under half the regular one, with no condition that explains it.
+  const doubtful =
+    price > 0 &&
+    Math.round(price * 100) % 100 === 1 &&
+    price < 0.5 * unitPrice &&
+    !(promo.minQty > 1) &&
+    !(promo.minPurchaseAmt > 0) &&
+    !SECOND_ITEM_RE.test(desc);
+  return doubtful ? "doubtful_price" : null;
+}
+
+const NOTE_MESSAGES = {
+  unreadable_price: () => "Not included in the total: the price of this promotion cannot be worked out from the store's data.",
+  doubtful_price: () => "Not included in the total: this price looks too low and a condition may be missing from the store's data.",
+  min_purchase: (amount) => `Not included in the total: this promotion applies only to baskets of at least ₪${amount}.`,
+};
+
+const promoNoteFor = (reason, description, minPurchaseAmt) => ({
+  reason,
+  description,
+  ...(reason === "min_purchase" ? { minPurchaseAmt } : {}),
+  message: NOTE_MESSAGES[reason](minPurchaseAmt),
+});
+
 /** Normalize promo minQty / discountRate / blended bundle price for "השני ב-X%" and single-unit leading-price promos. */
 export function normalizePromo(p, { price = 0, consensus = null, rowIsWeighted = false } = {}) {
   const desc = String(p?.description || "");
   const minQty = p.minQty > 0 ? p.minQty : 1;
   const secondItemPctMatch = desc.match(/(?:ה?שני|ה-?2)\s*ב-?\s*(\d{1,3})\s*%/);
   const isSecondItemDesc = Boolean(secondItemPctMatch) || /(?:ה?שני|ה-?2)\s*(?:ב-?\s*\d|מתנה|חינם)/.test(desc);
+  let rate = 0;
   if (isSecondItemDesc) {
-    const parsedPct = secondItemPctMatch ? parseFloat(secondItemPctMatch[1]) : p.discountRate;
-    const rate = parsedPct > 0 && parsedPct <= 100 ? parsedPct : /מתנה|חינם/.test(desc) ? 100 : 0;
+    // A placeholder row's rate is as made up as its price: only the text counts then.
+    const feedRate = isPlaceholderPrice(p.discountedPrice) ? 0 : p.discountRate;
+    const parsedPct = secondItemPctMatch ? parseFloat(secondItemPctMatch[1]) : feedRate;
+    rate = parsedPct > 0 && parsedPct <= 100 ? parsedPct : /מתנה|חינם/.test(desc) ? 100 : 0;
     if (price > 0 && rate > 0) {
       const bundleTotal = round2(price * (2 - rate / 100));
       let blendedPerMida = round2(bundleTotal / 2);
@@ -1146,6 +1227,12 @@ export function normalizePromo(p, { price = 0, consensus = null, rowIsWeighted =
         discountedPricePerMida: blendedPerMida,
       };
     }
+  }
+  const textRate = isPlaceholderPrice(p.discountedPrice) ? textRuleRate(desc) : null;
+  if (textRate !== null) {
+    return { ...p, minQty: 2, discountedPrice: 0, discountedPricePerMida: 0, discountRate: textRate };
+  }
+  if (isSecondItemDesc) {
     if (minQty < 2) {
       return {
         ...p,
@@ -1174,12 +1261,14 @@ export function computeBestLineTotal(
   unitPrice,
   qty,
   promos = [],
-  { includeClub = false, includeCoupons = false, basketSubtotal = null, regularUnitMeasurePrice = 0, now = new Date() } = {},
+  { includeClub = false, includeCoupons = false, basketSubtotal = null, regularUnitMeasurePrice = 0, weighted = false, now = new Date() } = {},
 ) {
   const regularTotal = Math.round(unitPrice * qty * 100) / 100;
   let bestTotal = regularTotal;
   let appliedPromo = null;
   let stockUpTip = null;
+  const problems = []; // promotions left out for their price
+  const waiting = []; // promotions whose minimum purchase is not reached
 
   const evalPromoAtQty = (p, evalQty, evalRegularTotal) => {
     const minQty = p.minQty > 0 ? p.minQty : 1;
@@ -1187,10 +1276,15 @@ export function computeBestLineTotal(
     const desc = p.description || "";
     const hasFixedTargetPrice = /(?:^|\s)ב-?\s*(\d+(?:\.\d+)?)(?:\s*(?:ש"?ח|ש|₪))?(?:\s|$|-)/.exec(desc);
     const isOnePlusOne = minQty === 2 && /1\s*\+\s*1|אחד\s*\+\s*אחד/.test(desc);
-    const isSecondItem = minQty === 2 && /(?:ה?שני|ה-?2)\s*(?:ב|מתנה)/.test(desc);
+    const isSecondItem = minQty === 2 && /(?:ה?שני|ה-?2)\s*(?:ב|מתנה|חינם)/.test(desc);
+    const payFor = parsePayFor(desc);
     const isAmountOff = (p.rewardType === 3 || /ש"ח\s*הנחה/.test(desc)) && !hasFixedTargetPrice;
 
-    if (isOnePlusOne && !(p.discountedPrice > 0) && !(p.discountRate > 0)) {
+    if (payFor) {
+      // The feed's price fields are ignored: they can be placeholders.
+      const sets = Math.floor(evalQty / payFor.buy + 1e-9);
+      candidate = (evalQty - sets * (payFor.buy - payFor.pay)) * unitPrice;
+    } else if (isOnePlusOne && !(p.discountedPrice > 0) && !(p.discountRate > 0)) {
       const sets = Math.floor(evalQty / 2);
       const rem = evalQty - sets * 2;
       candidate = sets * unitPrice + rem * unitPrice;
@@ -1247,7 +1341,13 @@ export function computeBestLineTotal(
         candidate = evalRegularTotal * (1 - p.discountRate / 100);
       }
     }
-    return candidate !== null ? Math.round(candidate * 100) / 100 : null;
+    if (candidate === null) return null;
+    // No real promotion takes more than 95% off.
+    if (candidate < evalRegularTotal * 0.05) {
+      problems.push({ reason: "unreadable_price", description: desc });
+      return null;
+    }
+    return Math.round(candidate * 100) / 100;
   };
 
   for (const p of promos) {
@@ -1255,14 +1355,21 @@ export function computeBestLineTotal(
     if (isRestrictedPromo(p)) continue;
     if (p.clubOnly && !includeClub) continue;
     if (p.isCoupon && !includeCoupons) continue;
-    if (p.minPurchaseAmt > 0 && (basketSubtotal === null || basketSubtotal < p.minPurchaseAmt)) continue;
-    const effPromo = normalizePromo(p);
-    const minQty = effPromo.minQty;
+    let effPromo = normalizePromo(p);
     const desc = effPromo.description || "";
+    const problem = promoProblem(effPromo, { unitPrice, weighted });
+    if (problem) {
+      problems.push({ reason: problem, description: desc });
+      continue;
+    }
+    const payFor = parsePayFor(desc);
+    if (payFor) effPromo = { ...effPromo, minQty: payFor.buy };
+    const minQty = effPromo.minQty;
+    const locked = p.minPurchaseAmt > 0 && (basketSubtotal === null || basketSubtotal < p.minPurchaseAmt);
     const allowFractional = minQty <= 1 && qty > 0 && qty < 1;
 
     if (qty < minQty && !allowFractional) {
-      if (minQty >= 2 && minQty <= 4 && unitPrice > 0) {
+      if (!locked && minQty >= 2 && minQty <= 4 && unitPrice > 0) {
         const bundleReg = Math.round(unitPrice * minQty * 100) / 100;
         const bundleTotal = evalPromoAtQty(effPromo, minQty, bundleReg);
         if (bundleTotal > 0 && bundleTotal < bundleReg) {
@@ -1285,17 +1392,26 @@ export function computeBestLineTotal(
       continue;
     }
 
-    // MaxQty counts units; RedemptionLimit counts redemptions (a weighted item's nominal MinQty counts as 1 unit).
+    // MaxQty counts units; RedemptionLimit counts redemptions (a weighted item's nominal MinQty counts as 1 unit,
+    // but a "buy X pay for Y" redemption is X).
     const caps = [];
     if (effPromo.maxQty > 0) caps.push(Math.max(effPromo.maxQty, minQty));
-    if (effPromo.redemptionLimit > 0) caps.push(effPromo.redemptionLimit * (minQty >= 1 ? minQty : 1));
+    if (effPromo.redemptionLimit > 0) caps.push(effPromo.redemptionLimit * (payFor || minQty >= 1 ? minQty : 1));
     const promoQty = caps.length ? Math.min(qty, ...caps) : qty;
     const saleCost = evalPromoAtQty(effPromo, promoQty, Math.round(unitPrice * promoQty * 100) / 100);
     let candidate = saleCost;
     if (candidate !== null && promoQty < qty) candidate = Math.round((candidate + unitPrice * (qty - promoQty)) * 100) / 100;
+    if (locked) {
+      if (candidate !== null && candidate > 0) waiting.push({ total: candidate, description: desc, minPurchaseAmt: p.minPurchaseAmt });
+      continue;
+    }
     if (candidate !== null && candidate > 0 && candidate < bestTotal) {
       bestTotal = candidate;
-      const effDiscPrice = minQty <= 1 ? Math.round((saleCost / promoQty) * 100) / 100 : p.discountedPrice;
+      let effDiscPrice = p.discountedPrice;
+      if (minQty <= 1) effDiscPrice = Math.round((saleCost / promoQty) * 100) / 100;
+      // Never show a placeholder: give the worked-out price of one bundle.
+      else if (payFor) effDiscPrice = round2(payFor.pay * unitPrice);
+      else if (isPlaceholderPrice(p.discountedPrice)) effDiscPrice = evalPromoAtQty(effPromo, minQty, round2(unitPrice * minQty));
       appliedPromo = {
         description: desc,
         minQty,
@@ -1309,7 +1425,15 @@ export function computeBestLineTotal(
       };
     }
   }
-  return { regularTotal, lineTotal: bestTotal, appliedPromo, ...(stockUpTip ? { stockUpTip } : {}) };
+  // One note per line: unreadable, then doubtful, then a minimum purchase that would make it cheaper.
+  const problem = problems.find((x) => x.reason === "unreadable_price") ?? problems[0];
+  const locked = waiting.filter((x) => x.total < bestTotal).sort((a, b) => a.total - b.total)[0];
+  const promoNote = problem
+    ? promoNoteFor(problem.reason, problem.description)
+    : locked
+      ? promoNoteFor("min_purchase", locked.description, locked.minPurchaseAmt)
+      : null;
+  return { regularTotal, lineTotal: bestTotal, appliedPromo, ...(stockUpTip ? { stockUpTip } : {}), ...(promoNote ? { promoNote } : {}) };
 }
 
 /**
@@ -1817,9 +1941,21 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
         if (!(p.discountRate > 0) && (p.minQty <= 1) && p.discountedPrice >= r.price && !(p.discountedPricePerMida > 0)) return false;
         return true;
       });
+      const shownPromos = visiblePromos.slice(0, 3).map((p) => {
+        const { promoNote } = computeBestLineTotal(r.price, Math.max(1, p.minQty), [p], {
+          includeClub: includeClubPromos,
+          includeCoupons,
+          basketSubtotal: Infinity,
+          regularUnitMeasurePrice: r.unit_price,
+          weighted: rowIsWeighted,
+          now,
+        });
+        return promoNote ? { ...p, priceNote: promoNote.reason } : p;
+      });
       const { lineTotal: effectiveUnit } = computeBestLineTotal(r.price, 1, allPromos, {
         includeClub: includeClubPromos,
         includeCoupons,
+        weighted: rowIsWeighted,
         regularUnitMeasurePrice: r.unit_price,
         now,
       });
@@ -1832,7 +1968,7 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
         storeId: r.store_id,
         inStock: "unknown",
         stockSource: "xml_unverified",
-        ...(visiblePromos.length ? { promos: visiblePromos.slice(0, 3) } : {}),
+        ...(shownPromos.length ? { promos: shownPromos } : {}),
       };
       if (effectiveUnit < entry.cheapestPrice) {
         entry.cheapestPrice = effectiveUnit;
@@ -2235,11 +2371,13 @@ export function compareBasket(
       includeClub: includeClubPromos,
       includeCoupons,
       regularUnitMeasurePrice: pa.rawUnitPrice ?? 0,
+      weighted: a.isWeighted,
     }).lineTotal;
     const lb = computeBestLineTotal(pb.price, qty, pb.promos ?? [], {
       includeClub: includeClubPromos,
       includeCoupons,
       regularUnitMeasurePrice: pb.rawUnitPrice ?? 0,
+      weighted: b.isWeighted,
     }).lineTotal;
     // Compare by effective unit price ONLY when both items share the same non-unit baseKind & valid baseSize
     if (a.baseKind && a.baseKind !== "unit" && a.baseKind === b.baseKind && a.baseSize > 0 && b.baseSize > 0) {
@@ -2538,6 +2676,7 @@ export function compareBasket(
           includeClub: includeClubPromos,
           includeCoupons,
           regularUnitMeasurePrice: pInfo.rawUnitPrice ?? 0,
+          weighted: chosen.isWeighted,
         });
         const resolveLiveLineTotal = (item) => {
           if (!item) return null;
@@ -2572,6 +2711,7 @@ export function compareBasket(
               includeClub: includeClubPromos,
               includeCoupons,
               regularUnitMeasurePrice: xp.rawUnitPrice ?? 0,
+              weighted: x.isWeighted,
             });
             const sameCanonicalKind =
               Boolean(chosen.baseKind) &&
@@ -2624,6 +2764,7 @@ export function compareBasket(
           ...(liveLineTotal !== null ? { liveCartPrice: true, feedLineTotal: calc.lineTotal } : {}),
           ...(liveLineTotal === null && calc.appliedPromo ? { appliedPromo: calc.appliedPromo } : {}),
           ...(calc.stockUpTip ? { stockUpTip: calc.stockUpTip } : {}),
+          ...(liveLineTotal === null && calc.promoNote ? { promoNote: calc.promoNote } : {}),
           ...(cheaperSwap ? { cheaperSwap } : {}),
           ...(!compact && alternatives.length ? { alternatives } : {}),
         };
@@ -2722,7 +2863,10 @@ export function compareBasket(
           includeCoupons,
           basketSubtotal: subtotal,
           regularUnitMeasurePrice: m.pInfo.rawUnitPrice ?? 0,
+          weighted: m.chosen.isWeighted,
         });
+        if (calc.promoNote) rowObj.perChain[c].promoNote = calc.promoNote;
+        else delete rowObj.perChain[c].promoNote;
         if (calc.lineTotal < rowObj.perChain[c].lineTotal) {
           rowObj.perChain[c].lineTotal = calc.lineTotal;
           rowObj.perChain[c].appliedPromo = calc.appliedPromo;
@@ -2915,7 +3059,11 @@ export function findCheaperAlternatives(db, query, { chain, quantity = 1, includ
 
   const refChain = chain && reference.prices[chain] ? chain : reference.cheapestChain;
   const refInfo = reference.prices[refChain];
-  const refCalc = computeBestLineTotal(refInfo.price, quantity, refInfo.promos ?? [], { includeClub: includeClubPromos, includeCoupons });
+  const refCalc = computeBestLineTotal(refInfo.price, quantity, refInfo.promos ?? [], {
+    includeClub: includeClubPromos,
+    includeCoupons,
+    weighted: reference.isWeighted,
+  });
   const refEffectiveUnitPrice = calcNormEffUnitPrice(refCalc.lineTotal, reference);
   const refEffUnit = reference.baseSize > 0 ? refCalc.lineTotal / (quantity * reference.baseSize) : refEffectiveUnitPrice;
 
@@ -2925,7 +3073,11 @@ export function findCheaperAlternatives(db, query, { chain, quantity = 1, includ
     if (reference.baseKind !== "unit" && cand.baseKind !== reference.baseKind) continue;
     for (const [c, pInfo] of Object.entries(cand.prices)) {
       if (chain && c !== chain) continue;
-      const calc = computeBestLineTotal(pInfo.price, quantity, pInfo.promos ?? [], { includeClub: includeClubPromos, includeCoupons });
+      const calc = computeBestLineTotal(pInfo.price, quantity, pInfo.promos ?? [], {
+        includeClub: includeClubPromos,
+        includeCoupons,
+        weighted: cand.isWeighted,
+      });
       const candEffectiveUnitPrice = calcNormEffUnitPrice(calc.lineTotal, cand);
       const candEffUnit = cand.baseSize > 0 ? calc.lineTotal / (quantity * cand.baseSize) : candEffectiveUnitPrice;
       const cheaperTotal = calc.lineTotal < refCalc.lineTotal;
@@ -2951,6 +3103,7 @@ export function findCheaperAlternatives(db, query, { chain, quantity = 1, includ
         inStock: pInfo.inStock ?? "unknown",
         stockSource: pInfo.stockSource ?? "xml_unverified",
         ...(calc.appliedPromo ? { appliedPromo: calc.appliedPromo } : {}),
+        ...(calc.promoNote ? { promoNote: calc.promoNote } : {}),
       });
     }
   }
@@ -2969,6 +3122,7 @@ export function findCheaperAlternatives(db, query, { chain, quantity = 1, includ
       inStock: refInfo.inStock ?? "unknown",
       stockSource: refInfo.stockSource ?? "xml_unverified",
       ...(refCalc.appliedPromo ? { appliedPromo: refCalc.appliedPromo } : {}),
+      ...(refCalc.promoNote ? { promoNote: refCalc.promoNote } : {}),
     },
     genericQuery,
     alternatives: alternatives.filter((a) => a.inStock !== false).slice(0, limit),
@@ -3052,7 +3206,7 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
     SELECT pr.chain, pr.barcode, pr.description, pr.min_qty, pr.discounted_price, pr.discounted_price_per_mida,
            pr.discount_rate, pr.reward_type, pr.club_only, pr.is_coupon, pr.min_purchase_amt, pr.end_date,
            pr.start_at, pr.days, pr.day_hours, pr.max_qty, pr.redemption_limit,
-           p.name, p.price, p.unit_price, p.unit_measure, m.store_id, m.promo_store_id
+           p.name, p.price, p.unit_price, p.unit_measure, p.is_weighted, m.store_id, m.promo_store_id
     FROM promos pr
     JOIN prices p ON p.chain = pr.chain AND p.barcode = pr.barcode
     LEFT JOIN sync_meta m ON m.chain = pr.chain
@@ -3062,7 +3216,7 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
   const scored = [];
   // Iterate so that the rows of every stored promotion are not all held at once.
   for (const r of db.prepare(sql).iterate(...params)) {
-    const qty = r.min_qty > 0 ? r.min_qty : 1;
+    const qty = parsePayFor(r.description)?.buy ?? (r.min_qty > 0 ? r.min_qty : 1);
     const promoObj = {
       description: r.description,
       minQty: qty,
@@ -3072,7 +3226,7 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
       rewardType: r.reward_type,
       clubOnly: Boolean(r.club_only),
       isCoupon: Boolean(r.is_coupon),
-      minPurchaseAmt: 0,
+      minPurchaseAmt: r.min_purchase_amt,
       endDate: r.end_date,
       startAt: r.start_at,
       days: r.days,
@@ -3085,7 +3239,15 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
       r.price,
       qty,
       [promoObj],
-      { includeClub: includeClubPromos, includeCoupons: true, regularUnitMeasurePrice: r.unit_price, now },
+      // Deals list conditional promotions too, with their minPurchaseAmt.
+      {
+        includeClub: includeClubPromos,
+        includeCoupons: true,
+        basketSubtotal: Infinity,
+        regularUnitMeasurePrice: r.unit_price,
+        weighted: Boolean(r.is_weighted),
+        now,
+      },
     );
     if (!calc.appliedPromo || !(calc.appliedPromo.savings > 0)) continue;
     const discountPct = Math.round((calc.appliedPromo.savings / calc.regularTotal) * 100);
