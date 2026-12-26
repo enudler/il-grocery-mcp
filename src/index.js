@@ -15,6 +15,11 @@ import {
   compareBasket,
   findCheaperAlternatives,
   filterByKind,
+  judgeLiveItem,
+  pickForCart,
+  preferPlain,
+  cartPool,
+  whyNotPicked,
   verifyCandidatesStock,
   findDeals,
   getUserStaples,
@@ -309,6 +314,7 @@ async function mergeLiveRamiLevyIntoComparison(db, items, comparison, { store } 
   const { storeId, storeSource } = rl.resolveRamiLevyStore({ paramStore: store, customer });
   const CONCURRENCY = 4;
   const liveHits = new Array(items.length).fill(null);
+  const refused = new Array(items.length).fill(null);
 
   for (let i = 0; i < items.length; i += CONCURRENCY) {
     await Promise.all(
@@ -317,10 +323,17 @@ async function mergeLiveRamiLevyIntoComparison(db, items, comparison, { store } 
         const q = String(req.query || "").trim();
         if (!q) return;
         try {
-          const res = await rl.searchRamiLevyCatalog(q, { store: storeId, limit: 5, customer });
-          const exactBc = isUniversalBarcode(q) ? res.items.find((x) => x.barcode === q) : null;
-          const pick = exactBc ?? res.items.find((x) => x.inStock === true) ?? res.items.find((x) => x.inStock !== false) ?? res.items[0] ?? null;
-          liveHits[idx] = pick;
+          const res = await rl.searchRamiLevyCatalog(q, { store: storeId, limit: 15, customer });
+          const isBarcode = isUniversalBarcode(q);
+          const exactBc = isBarcode ? res.items.find((x) => x.barcode === q) : null;
+          // The same gate as the synced prices: a live hit that is not the food asked for is not priced.
+          let passing = res.items;
+          if (!isBarcode) {
+            const judged = res.items.map((item) => ({ item, ...judgeLiveItem(db, q, item, "rami_levy") }));
+            passing = preferPlain(judged.filter((x) => x.verdict === "ok"), (x) => x.extra).map((x) => x.item);
+            if (!passing.length) refused[idx] = judged;
+          }
+          liveHits[idx] = exactBc ?? pickForCart(q, passing) ?? null;
         } catch {
           liveHits[idx] = null;
         }
@@ -379,8 +392,13 @@ async function mergeLiveRamiLevyIntoComparison(db, items, comparison, { store } 
       };
       total = round2(total + lineTotal);
       matched += 1;
+      if (row.notPicked) {
+        delete row.notPicked.rami_levy;
+        if (!Object.keys(row.notPicked).length) delete row.notPicked;
+      }
     } else {
       row.perChain.rami_levy = null;
+      row.notPicked = { ...row.notPicked, rami_levy: whyNotPicked(refused[i] ?? [], "rami_levy") };
       missing.push(req.name || req.query);
     }
   }
@@ -465,6 +483,8 @@ export function annotationsForTool(name) {
   return { readOnlyHint: true, destructiveHint: false, idempotentHint: true };
 }
 
+const ITEM_RULES =
+  " An item is the food that was asked for or it is missing: `perChain` is then null and `notPicked[chain]` gives a `code` (not_found, not_the_item, other_size, unconfirmed) and a `reason`. With other_size or unconfirmed it also has `offered`, the closest product: ask the user before taking it, it is in no total.";
 const PRICE_NOTE_RULE = " A price marked by `promoNote` or `priceNote` is not to be quoted as the price.";
 const DEAL_CONDITION_RULE = " A deal marked `isCoupon` or `requiresVoucher` applies only with that coupon or voucher: say so when quoting it." +
   " On a `requiresVoucher` deal, `promoTotal` is one unit's price less the voucher amount, not the total for `minQty` units.";
@@ -524,7 +544,7 @@ export function createServer() {
 
   server.tool(
     "grocery_compare_basket",
-    `Compare a full shopping list across all ${ALL_CHAINS.length} synced Israeli supermarkets. Includes landed cost (basket + estimated delivery fee), common-items totals, stock-up promo tips, split-basket savings alert, exact vs cheapest_alternative mode, promos, coupons, and unit prices. Tell the user the date each delivery fee was checked, say when a fee is unverified, and warn when the basket is below a chain's minimum order.` + CHEAPEST_RULES + PRICE_NOTE_RULE,
+    `Compare a full shopping list across all ${ALL_CHAINS.length} synced Israeli supermarkets. Includes landed cost (basket + estimated delivery fee), common-items totals, stock-up promo tips, split-basket savings alert, exact vs cheapest_alternative mode, promos, coupons, and unit prices. Tell the user the date each delivery fee was checked, say when a fee is unverified, and warn when the basket is below a chain's minimum order.` + ITEM_RULES + CHEAPEST_RULES + PRICE_NOTE_RULE,
     {
       items: z.array(
         z.object({
@@ -574,7 +594,7 @@ export function createServer() {
   // ---- Flagship "Pay Less & Get Quickly" Planner ----
   server.tool(
     "grocery_plan_shop",
-    "All-in-one shopping planner optimized for paying less and getting groceries quickly. Compares all Israeli delivery supermarkets (including express Wolt Market 20-40 min & AM:PM), computes landed cost (basket + delivery fee), exact vs private-label swap savings, stock-up promo tips, split-basket savings, and live delivery slots/branches. Tell the user the date each delivery fee was checked, say when a fee is unverified, and warn when the basket is below a chain's minimum order." + CHEAPEST_RULES + PRICE_NOTE_RULE,
+    "All-in-one shopping planner optimized for paying less and getting groceries quickly. Compares all Israeli delivery supermarkets (including express Wolt Market 20-40 min & AM:PM), computes landed cost (basket + delivery fee), exact vs private-label swap savings, stock-up promo tips, split-basket savings, and live delivery slots/branches. Tell the user the date each delivery fee was checked, say when a fee is unverified, and warn when the basket is below a chain's minimum order." + ITEM_RULES + CHEAPEST_RULES + PRICE_NOTE_RULE,
     {
       items: z
         .array(
@@ -722,6 +742,10 @@ export function createServer() {
               typicalSpeed: recommended.typicalSpeed,
               matched: recommended.matched,
               missing: recommended.missing,
+              // Why each missing item is missing there, with the closest product to ask the user about.
+              notPicked: smart.items
+                .filter((row) => row.notPicked?.[recommended.chain])
+                .map((row) => ({ item: row.query, ...row.notPicked[recommended.chain] })),
               reason: recommendationReason,
             }
           : null,
@@ -935,7 +959,7 @@ export function createServer() {
             continue;
           }
           const res = await rl.searchRamiLevyCatalog(req.query, { store: effStore, limit: 5, strict: true });
-          const match = res.items.find((x) => x.inStock === true) ?? res.items.find((x) => x.inStock !== false) ?? res.items[0];
+          const match = pickForCart(req.query, res.items);
           if (!match) {
             if (/^\d{4,6}$/.test(req.query.trim())) {
               const pid = parsePositiveIntId(req.query.trim(), "Rami Levy");
@@ -998,8 +1022,7 @@ export function createServer() {
             continue;
           }
           const res = await hh.searchHaziHinamOnline(req.query, { limit: 5, strict: true });
-          const items = filterByKind(req.query, res.items);
-          const match = items.find((x) => x.inStock === true) ?? items.find((x) => x.inStock !== false) ?? items[0];
+          const match = pickForCart(req.query, filterByKind(req.query, res.items));
           if (!match?.id) {
             const { resolvedName, alternatives } = await findSameStoreAlternatives(db, chain, req);
             notFound.push({
@@ -1053,7 +1076,7 @@ export function createServer() {
             }
           } else {
             const res = await sp.searchSelfpointCatalog(chain, req.query, { limit: 10, strict: true });
-            match = sp.pickBestSelfpointMatch(req.query, filterByKind(req.query, res.items), { isBarcode: false });
+            match = sp.pickBestSelfpointMatch(req.query, cartPool(req.query, filterByKind(req.query, res.items)), { isBarcode: false });
           }
           if (!match?.id) {
             const { resolvedName, alternatives } = await findSameStoreAlternatives(db, chain, req);
@@ -1089,7 +1112,7 @@ export function createServer() {
         }
         const res = await sh.searchShufersalOnline(req.query, { limit: 5 });
         const found = filterByKind(req.query, res.items);
-        const match = found.find((x) => x.inStock === true) ?? found.find((x) => x.inStock !== false) ?? found[0];
+        const match = pickForCart(req.query, found);
         if (!match?.code) {
           const { resolvedName, alternatives } = await findSameStoreAlternatives(db, chain, req);
           notFound.push({
@@ -1136,7 +1159,7 @@ export function createServer() {
 
   server.tool(
     "grocery_compare_cart",
-    `Fetch your current live online cart from Rami Levy, Shufersal, Hazi Hinam, Tiv Taam, or Freshmarket and compare every item (barcode-first, with cleaned text fallback) across online Israeli supermarkets.` + CHEAPEST_RULES,
+    `Fetch your current live online cart from Rami Levy, Shufersal, Hazi Hinam, Tiv Taam, or Freshmarket and compare every item (barcode-first, with cleaned text fallback) across online Israeli supermarkets.` + ITEM_RULES + CHEAPEST_RULES,
     {
       chain: z.enum(["shufersal", "rami_levy", "hazi_hinam", "tiv_taam", "freshmarket"]).describe("Supermarket chain whose live cart to compare"),
       store: z.string().optional().describe("Optional Rami Levy store ID override (defaults to your account's assigned store)"),
@@ -1325,7 +1348,7 @@ export function createServer() {
 
   server.tool(
     "grocery_deals_for_last_order",
-    `Fetch your latest (or specified) supermarket order, extract all products you bought, and compare the entire basket across all ${ALL_CHAINS.length} Israeli supermarkets today — highlighting cheapest store, active promos, coupons, and cheaper swaps.` + CHEAPEST_RULES,
+    `Fetch your latest (or specified) supermarket order, extract all products you bought, and compare the entire basket across all ${ALL_CHAINS.length} Israeli supermarkets today — highlighting cheapest store, active promos, coupons, and cheaper swaps.` + ITEM_RULES + CHEAPEST_RULES,
     {
       chain: z.enum(["shufersal", "rami_levy", "tiv_taam", "freshmarket"]).describe("Supermarket chain to pull your past order from"),
       orderId: z.string().optional().describe("Optional specific orderId; defaults to your most recent order"),

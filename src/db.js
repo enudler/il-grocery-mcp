@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { canonText, judge, parseIntent, wordForms, startsWithNoun } from "./match.js";
 
 export const DATA_DIR = process.env.GROCERY_DATA_DIR || path.join(os.homedir(), ".il-grocery-mcp");
 const DB_PATH = path.join(DATA_DIR, "prices.sqlite");
@@ -95,8 +96,20 @@ export function isRestrictedPromo(p) {
   return false;
 }
 
-export const normalizeText = (s) =>
-  String(s || "")
+/** Cached: a basket reads the same names for every item, search and check. */
+export function normalizeText(s) {
+  const text = String(s || "");
+  let out = normalized.get(text);
+  if (out === undefined) {
+    if (normalized.size >= 100000) normalized.clear();
+    normalized.set(text, (out = normalizeName(text)));
+  }
+  return out;
+}
+const normalized = new Map();
+
+const normalizeName = (text) =>
+  text
     .toLowerCase()
     .replace(/['`׳"״]+/g, "")
     .replace(/(?<!\d)\.(?!\d)/g, " ")
@@ -106,6 +119,11 @@ export const normalizeText = (s) =>
     .replace(/(\d)([\u0590-\u05ff])/g, "$1 $2")
     // Collapse Hebrew ktiv male double-yod in feminine/plural endings (שמינייה -> שמיניה, עגבנייה -> עגבניה)
     .replace(/יי([הת])(?=\s|$)/g, "י$1")
+    // "%3" and "3 אחוז" are "3%"
+    .replace(/(?<!\d\s*)%\s*(\d+(?:\.\d+)?)/g, "$1%")
+    .replace(/(\d+(?:\.\d+)?)\s*אחוז(?:ים)?(?=\s|$)/g, "$1%")
+    // "ש.שועל" is "שיבולת שועל"
+    .replace(/(^|\s)ש\s+שועל(?=\s|$)/g, "$1שיבולת שועל")
     // Normalize Hebrew spelling variants
     .replace(/(^|\s)לאבנה(?=\s|$)/g, "$1לבנה")
     // Normalize attached & standalone Hebrew weight/volume units
@@ -123,6 +141,8 @@ export const normalizeText = (s) =>
     .replace(/(^|\s)(?:ש זית|שזית|שמ זית|שמזית|שמןזית)(?=\s|$)/g, "$1שמן זית")
     .replace(/(^|\s)(?:בש זית|בשזית|בשמ זית|בשמזית)(?=\s|$)/g, "$1בשמן זית")
     .replace(/(^|\s)ז כתית(?=\s|$)/g, "$1זית כתית")
+    // A short "בש." before any other oil word
+    .replace(/(^|\s)בש (?=(?:קנולה|סויה|חמניות|חמניה|חמנית|צמחי|תירס|קוקוס|כתית)(?=\s|$))/g, "$1בשמן ")
     .trim();
 
 const STORE_NOISE_PHRASES = [
@@ -160,6 +180,7 @@ function hebrewStems(t) {
 }
 
 const TOKEN_SYNONYMS = {
+  תרסיס: ["ספריי"],
   l: ["גדול"],
   גדול: ["l"],
   m: ["בינוני"],
@@ -290,7 +311,8 @@ const ZERO_DIET_RE = /(?:^|\s)(?:זירו|zero|דיאט|diet|מקס|max|פרי|f
 
 export function extractQuerySize(rawQuery) {
   // Strip pasta/model/shape numbers (e.g. "מס' 7", "מספר 5", "מס 3", "#7") so they never multiply into baseSize
-  const raw = String(rawQuery || "").replace(/(?:מספר|מס'?|#)\s*\d+/g, " ");
+  // A fat percentage written "%3" is not a pack count ("חלב %3 1 ליטר").
+  const raw = String(rawQuery || "").replace(/(?:מספר|מס'?|#)\s*\d+/g, " ").replace(/(?<!\d\s*)%\s*\d+(?:\.\d+)?/g, " ");
   // 0. Egg cartons ("ביצים L 12", "ביצים אומגה3 12יחידות L") — NEVER match egg noodles ("אטריות ביצים") or parse "L" as liters!
   if (isActualEggCarton(raw)) {
     const cleanedEggs = raw.replace(/אומגה\s*3/g, " ");
@@ -431,7 +453,7 @@ const PLANT_MILKS = ["oat", "soy", "almond", "rice", "coconut"];
 /** Plant milks also sold as "משקה". Not coconut: a coconut drink is not coconut milk. */
 const DRINK_MILKS = ["oat", "soy", "almond", "rice"];
 /** A name with one of these is another product than a plant milk, unless the query says it too. */
-const NOT_PLANT_MILK = [["קפה"], ["שוקו", "שוקולד"], ["בטעם"], ["יוגורט"]];
+const NOT_PLANT_MILK = [["קפה", "קפוצינו", "קפוצ", "לאטה", "אספרסו", "נסקפה"], ["שוקו", "שוקולד"], ["בטעם"], ["יוגורט"]];
 /** Flavours that put a plant milk after a plain one. "וני" is a cut-off "וניל". */
 const MILK_FLAVOURS = ["וני", "וניל", "ווניל", "בוניל", "תמר", "תמרים", "קרמל", "בננה", "תות", "לוז", "אגוזים", "דבש", "מייפל", "קינמון"];
 /** Products that may be packed in or made with oil: with one of these in a name, the oil is not the product. */
@@ -439,7 +461,7 @@ const NOT_OIL = [
   "טונה", "סרדין", "סרדינים", "מקרל", "אנשובי", "לבנה", "לאבנה", "גבינה", "גבינת", "ממרח", "פסטו", "סלט", "חומוס",
   "עגבניות", "קרקר", "קרקרים", "פריכיות", "לחם", "ציפס", "חטיף", "סבון", "אלסבון", "פלמוליב", "שמפו", "קרם",
 ];
-const OIL_TYPES = { olive: ["זית"], canola: ["קנולה"], soy: ["סויה"], sunflower: ["חמניות"] };
+const OIL_TYPES = { olive: ["זית"], canola: ["קנולה"], soy: ["סויה"], sunflower: ["חמניות", "חמניה", "חמנית"], corn: ["תירס"], coconut: ["קוקוס"] };
 /** How a canned fish is packed. A shortened name may say "שמן זית" without "בשמן". */
 const PACKED_IN = {
   water: ["במים", "מים"],
@@ -661,6 +683,21 @@ export function matchesKind(query, name) {
   return !rank || rank(name) !== null;
 }
 
+/** True when `name` states a kind, and it is not the one `query` asks for. A name that states none does not. */
+export function statesOtherKind(query, name) {
+  const q = kindText(query);
+  const n = kindText(name);
+  return KIND_FAMILIES.filter((f) => asksFor(f, q)).some((family) =>
+    family.facets.some((facet) => {
+      const wanted = statedKinds(family, facet, q);
+      const found = statedKinds(family, facet, n, { joined: family.isMilk });
+      if (!found || (!wanted && !facet.required)) return false;
+      // A mix of plant milks holds the one asked for.
+      return family.isMilk && wanted ? !wanted.split(",").every((k) => found.split(",").includes(k)) : found !== wanted;
+    }),
+  );
+}
+
 /** The items of the kind `query` names, the preferred ones first. */
 export function filterByKind(query, items = []) {
   const rank = kindRanker(query);
@@ -774,7 +811,7 @@ const BRAND_PHRASES = [
 ];
 
 // Single-word Israeli supermarket brand tokens stripped when searching for cheaper same-function substitutes
-const BRAND_WORDS = new Set([
+export const BRAND_WORDS = new Set([
   "תנובה", "שטראוס", "אסם", "אוסם", "תלמה", "זוגלובק", "עילית", "עלית", "טרה", "יטבתה",
   "סוגת", "היינץ", "נסטלה", "דנונה", "מילקי", "פריגת", "אנגל", "ברמן", "מאפיית", "ויליפוד",
   "פפסי", "שוופס", "נביעות", "שופרסל", "קרפור", "מותג", "אחלה", "צבר",
@@ -1027,7 +1064,7 @@ export function initDb(filePath) {
   db.exec("CREATE INDEX IF NOT EXISTS idx_prices_norm_name ON prices(norm_name)");
 
   // Backfill norm_name on existing rows once or after normalization schema upgrade
-  const NORM_VERSION = 5;
+  const NORM_VERSION = 6;
   const curVersion = db.prepare("PRAGMA user_version").get()?.user_version ?? 0;
   const missing = curVersion < NORM_VERSION
     ? db.prepare("SELECT chain, barcode, name FROM prices LIMIT 1").all()
@@ -1810,10 +1847,26 @@ export function computeBestLineTotal(
   return { regularTotal, lineTotal: bestTotal, appliedPromo, ...(stockUpTip ? { stockUpTip } : {}), ...(promoNote ? { promoNote } : {}) };
 }
 
+/** The feed row says no size of its own: nothing, or "1 unit". "1 ליטר" is a size. */
+const noQuantity = (r) => !(r.quantity > 1 || (r.quantity > 0 && /ליטר|ק["״]?ג/.test(r.unit_qty ?? "")));
+
+/**
+ * Whether more names of the barcode state a single item of pack `p`'s size than state the pack.
+ * Then a name with no feed quantity is taken at its word ("1 ל" beside one "2*1 ליטר").
+ */
+function packOutnumbered(entries) {
+  const stated = entries.map((e) => extractQuerySize(e.r.name)).filter(Boolean);
+  return (p) => {
+    const count = (match) => stated.filter((s) => s.kind === p.kind && match(s)).length;
+    const singles = count((s) => !s.isMultipack && s.size === p.perUnit);
+    return singles > count((s) => s.explicitMultipack && s.perUnit === p.perUnit);
+  };
+}
+
 /**
  * Relevance-ranked product search by barcode or Hebrew/English query across all synced chains.
  */
-export function searchProducts(db, query, { chain, limit = 15, includeClubPromos = false, includeCoupons = false, relaxed = false, sizeText } = {}) {
+export function searchProducts(db, query, { chain, limit = 15, includeClubPromos = false, includeCoupons = false, relaxed = false, allowWords = [], sizeText } = {}) {
   const q = String(query || "").trim();
   if (!q) return [];
 
@@ -2104,7 +2157,7 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
   // Hard guardrails for text queries (apply to BOTH exact and cheapest_alternative)
   const expandedForBlock = expandPhraseSynonyms(normQuery);
   const activeHardBlock = !isBarcodeQuery
-    ? HARD_BLOCK_WORDS.filter((w) => !expandedForBlock.includes(w) && !(plantDrink && w === "משקה"))
+    ? HARD_BLOCK_WORDS.filter((w) => !expandedForBlock.includes(w) && !allowWords.includes(w) && !(plantDrink && w === "משקה"))
     : [];
   const blockMaadan = !isBarcodeQuery && !/מילקי|דנונה|יופלה|מולר|קרלו|גמדים|מעדן/.test(expandedForBlock);
   const queryFatMatches = !isBarcodeQuery ? [...normQuery.matchAll(/\b(\d+(?:\.\d+)?)\s*%/g)].map((m) => m[1]) : [];
@@ -2243,16 +2296,24 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
     }
 
     const groups = new Map();
-    for (const { normUnit: u } of measurable) {
+    const namedPacks = measurable.map((e) => extractQuerySize(e.r.name)).filter((s) => s?.explicitMultipack && s.perUnit > 0);
+    const outnumbered = packOutnumbered(bucketEntries);
+    for (const { r, normUnit: u } of measurable) {
       const key = `${u.baseKind}:${Math.round(u.baseSize)}`;
-      const g = groups.get(key) ?? { count: 0, sample: u, hasMultipack: false, hasExplicitMultipack: false };
+      const g = groups.get(key) ?? { count: 0, sample: u, hasMultipack: false, hasExplicitMultipack: false, named: 0 };
       g.count += 1;
+      const stated = extractQuerySize(r.name);
+      // With no quantity, "330 מל" beside another chain's "6*330" is one can, not a vote against the pack.
+      const oneCan =
+        noQuantity(r) && !stated?.isMultipack && namedPacks.some((p) => p.kind === stated?.kind && p.perUnit === stated.size && !outnumbered(p));
+      if (!oneCan && stated?.kind === u.baseKind && Math.round(stated.size) === Math.round(u.baseSize)) g.named += 1;
       if (u.isMultipack) g.hasMultipack = true;
       if (u.explicitMultipack) g.hasExplicitMultipack = true;
       groups.set(key, g);
     }
     const anyExplicitMultipack = [...groups.values()].some((g) => g.hasExplicitMultipack);
     const ranked = [...groups.values()].sort((a, b) => {
+      if (a.named !== b.named) return b.named - a.named;
       // Explicit name multipacks (e.g. "6*1.75 ליטר" = 10500, "150 מ\"ל * 12" = 1800) beat XML rounded quantities (11000, 1920)
       if (anyExplicitMultipack && a.hasExplicitMultipack !== b.hasExplicitMultipack) return a.hasExplicitMultipack ? -1 : 1;
       if (anyMultipack && a.hasMultipack !== b.hasMultipack) return a.hasMultipack ? -1 : 1;
@@ -2267,7 +2328,9 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
       }
       return b.sample.baseSize - a.sample.baseSize;
     });
-    return { ...ranked[0].sample, isMultipack: anyMultipack || ranked[0].sample.isMultipack };
+    // A multipack cue on a size that lost the vote says nothing about the winner.
+    const lostMultipack = ranked.slice(1).some((g) => g.hasMultipack);
+    return { ...ranked[0].sample, isMultipack: ranked[0].hasMultipack || (anyMultipack && !lostMultipack) };
   };
 
   const computeCanonicalUnitPrice = (price, consensus, rowIsWeighted, fallbackUp) => {
@@ -2336,9 +2399,30 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
       cheapestPrice: Infinity,
       cheapestUnitPrice: Infinity,
     };
+    const outnumbered = packOutnumbered(consensusPool);
+    const packs = consensusPool.map((e) => extractQuerySize(e.r.name)).filter((s) => s?.explicitMultipack && s.perUnit > 0);
+    const near = (a, b) => Math.abs(a - b) <= b * 0.05;
     for (const { r, normUnit } of bucketEntries) {
       const rowIsWeighted = Boolean(r.is_weighted || consensus.inferredWeighted);
-      const canonicalUp = computeCanonicalUnitPrice(r.price, consensus, rowIsWeighted, normUnit.unitPrice);
+      // A chain's own clear size is never overridden by another chain's.
+      const stated = rowIsWeighted ? null : extractQuerySize(r.name);
+      // "330 מל" at a chain whose quantity is that of the 6*330 another chain names is the size of one can.
+      // With no quantity in the feed, the one can is all the row itself says.
+      const onePiece =
+        stated &&
+        !stated.isMultipack &&
+        packs.some(
+          (p) =>
+            p.kind === stated.kind &&
+            near(p.perUnit, stated.size) &&
+            near(p.size, consensus.baseSize) &&
+            (noQuantity(r) ? !outnumbered(p) : near(normUnit.baseSize, consensus.baseSize)),
+        );
+      const ownSize =
+        !onePiece && stated && isMeasurableKind(stated.kind) && stated.size > 0 && !near(stated.size, consensus.baseSize)
+          ? { baseKind: stated.kind, baseSize: stated.size, isMultipack: Boolean(stated.isMultipack), sizeAssumed: false }
+          : null;
+      const canonicalUp = computeCanonicalUnitPrice(r.price, ownSize ?? consensus, rowIsWeighted, normUnit.unitPrice);
       const allPromos = (promoMap.get(`${r.chain}:${r.barcode}`) ?? [])
         .map((p) => normalizePromo(p, { price: r.price, consensus, rowIsWeighted }))
         .filter((p) => isPromoActive(p, now) && !isRestrictedPromo(p));
@@ -2368,12 +2452,13 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
         regularUnitMeasurePrice: r.unit_price,
         now,
       });
-      const effectiveUp = computeCanonicalUnitPrice(effectiveUnit, consensus, rowIsWeighted, effectiveUnit);
+      const effectiveUp = computeCanonicalUnitPrice(effectiveUnit, ownSize ?? consensus, rowIsWeighted, effectiveUnit);
       entry.prices[r.chain] = {
         price: r.price,
         unitPrice: canonicalUp,
         rawUnitPrice: r.unit_price,
         unitMeasure: consensus.unitMeasure,
+        ...(ownSize ? { ownSize } : {}),
         storeId: r.store_id,
         inStock: "unknown",
         stockSource: "xml_unverified",
@@ -2734,6 +2819,113 @@ export function rankChains(chains, itemRows, itemCount) {
   };
 }
 
+/** The product as one chain sells it: with that chain's own pack size where its name states another. */
+const atChain = (cand, chain) => (cand?.prices?.[chain]?.ownSize ? { ...cand, ...cand.prices[chain].ownSize } : cand);
+
+/** Judges search results for one basket item, chain by chain, on every name of the barcode. */
+function makeGate(db, intent) {
+  const plantMilkAsked = Boolean(plantMilk(kindText(intent.text)));
+  const rowsByBarcode = new Map();
+  const load = (cands) => {
+    const wanted = [...new Set(cands.map((x) => x.barcode))].filter((bc) => !rowsByBarcode.has(bc));
+    if (!wanted.length) return;
+    for (const bc of wanted) rowsByBarcode.set(bc, []);
+    const sql = `SELECT chain, barcode, name, is_weighted FROM prices WHERE barcode IN (${wanted.map(() => "?").join(",")})`;
+    for (const r of db.prepare(sql).all(...wanted)) rowsByBarcode.get(r.barcode).push(r);
+  };
+  const verdicts = new Map();
+  const verdict = (cand, chain) => {
+    const key = `${chain}|${cand.barcode}`;
+    if (!verdicts.has(key)) verdicts.set(key, judgeAt(cand, chain));
+    return verdicts.get(key);
+  };
+  const judgeAt = (cand, chain) => {
+    load([cand]);
+    const rows = rowsByBarcode.get(cand.barcode);
+    const own = rows.find((r) => r.chain === chain);
+    const ownName = own?.name ?? cand.name;
+    // A weighed or short-PLU number means another product at another chain.
+    const shared = !own?.is_weighted && isUniversalBarcode(cand.barcode);
+    const view = atChain(cand, chain);
+    return judge(intent, {
+      ownName,
+      names: shared ? [ownName, ...rows.filter((r) => !r.is_weighted).map((r) => r.name)] : [ownName],
+      weighted: Boolean(cand.isWeighted),
+      baseKind: view.baseKind,
+      baseSize: view.baseSize,
+      sizeAssumed: view.sizeAssumed,
+      plantMilk: plantMilkAsked,
+    });
+  };
+  return { load, verdict };
+}
+
+const lastFinal = (w) => w.replace(/[נמכפצ]$/, (c) => ({ נ: "ן", מ: "ם", כ: "ך", פ: "ף", צ: "ץ" })[c]);
+/** Why a chain has no item, with the best product it can only offer. An offer enters no total. */
+export function whyNotPicked(rows, chain, anySeen = rows.length > 0) {
+  const price = (x) => x.cand.prices[chain].price;
+  const best = ["unconfirmed", "other_size"]
+    .map((code) => rows.filter((x) => x.verdict === code).sort((a, b) => price(a) - price(b))[0])
+    .find(Boolean);
+  if (best) {
+    const { cand } = best;
+    const size = packSize({ baseKind: cand.baseKind, baseSize: cand.baseSize, sizeAssumed: cand.sizeAssumed, weighted: cand.isWeighted });
+    return { code: best.verdict, reason: best.reason, offered: { barcode: cand.barcode, name: cand.name, price: price(best), packSize: size } };
+  }
+  return anySeen
+    ? { code: "not_the_item", reason: "Only other products were found." }
+    : { code: "not_found", reason: "No matching product was found." };
+}
+
+/**
+ * Judges a product from a chain's live catalog, on its name there and every synced name of its barcode.
+ * The verdict carries the product in the shape `whyNotPicked` reads.
+ */
+export function judgeLiveItem(db, query, item, chain) {
+  const barcode = String(item.barcode || "");
+  const rows = isUniversalBarcode(barcode)
+    ? db.prepare("SELECT name FROM prices WHERE barcode = ? AND is_weighted = 0").all(barcode)
+    : [];
+  const size = normalizeUnit({ name: item.name, price: item.price });
+  const intent = parseIntent(query);
+  const verdict = judge(intent, {
+    ownName: item.name,
+    names: [item.name, ...rows.map((r) => r.name)],
+    baseKind: size.baseKind,
+    baseSize: size.baseSize,
+    sizeAssumed: size.sizeAssumed,
+    plantMilk: Boolean(plantMilk(kindText(intent.text))),
+  });
+  const cand = { barcode: barcode || String(item.id || ""), name: item.name, ...size, prices: { [chain]: { price: item.price } } };
+  return { ...verdict, cand };
+}
+
+/** The live items a cart picks from: those not out of stock, of the best kind among them. */
+export function cartPool(query, items = []) {
+  const orderable = items.filter((x) => x.inStock !== false);
+  return preferredKind(kindRanker(query), orderable.length ? orderable : items);
+}
+
+/** The live item a cart takes: of those not out of stock, a plain one before a flavoured one or a mix. */
+export function pickForCart(query, items = []) {
+  const pool = cartPool(query, items);
+  return pool.find((x) => x.inStock === true) ?? pool[0];
+}
+
+/** The items that are not `isExtra`, or all of them when there is no other. */
+export function preferPlain(items, isExtra) {
+  const plain = items.filter((x) => !isExtra(x));
+  return plain.length ? plain : items;
+}
+
+/** Searches that find the noun however a chain writes it. */
+function nounTerms(noun) {
+  if (noun === "תפוחי אדמה") return [noun, "תפוח אדמה"];
+  if (noun === "נייר כסף") return [noun, "רדיד אלומיניום", "נייר אלומיניום"];
+  if (noun === "נוזל כלים") return [noun, "סבון כלים", "נוזל לכלים"];
+  return [...new Set([noun, ...wordForms(noun).map(lastFinal)])];
+}
+
 /**
  * Compare a basket across all synced chains.
  * mode: "exact" (match identical barcode when possible) | "cheapest_alternative" (pick cheapest size-comparable item per chain)
@@ -2798,6 +2990,9 @@ export function compareBasket(
     return la - lb || pa.price - pb.price;
   };
 
+  const recallCache = new Map();
+  const hasName = db.prepare("SELECT 1 FROM prices WHERE chain = ? AND norm_name LIKE ? LIMIT 1");
+
   for (let rowIdx = 0; rowIdx < items.length; rowIdx++) {
     const req = items[rowIdx];
     const qty = Number(req.quantity) > 0 ? Number(req.quantity) : 1;
@@ -2826,27 +3021,66 @@ export function compareBasket(
       }
     }
 
+    if (!isBarcodeReq && !chainSpecificPlu && canonText(effectiveQuery) !== normalizeText(effectiveQuery)) {
+      effectiveQuery = canonText(effectiveQuery);
+    }
+    const allowWords = isBarcodeReq ? [] : parseIntent(effectiveQuery).allowWords;
+    const search = { limit: 80, includeClubPromos, includeCoupons, allowWords };
+
     const fallbackText = req.name ? cleanQueryForTextSearch(req.name) : "";
     const normReq = normalizeText(effectiveQuery);
     const isPlainProduceQuery =
       !isBarcodeReq && !chainSpecificPlu && !PACKAGED_HINT_RE.test(normReq) && !asksForPackedKind(effectiveQuery);
-    let candidates = chainSpecificPlu ? [] : searchProducts(db, effectiveQuery, { limit: 80, includeClubPromos, includeCoupons, sizeText: pluName || undefined });
+    // The uncleaned text of a text or PLU query, for its pack size.
+    const queryText = pluName || (isBarcodeReq ? undefined : rawQuery);
+    let candidates = chainSpecificPlu ? [] : searchProducts(db, effectiveQuery, { ...search, sizeText: queryText });
     // The uncleaned text behind each derived query, for its pack size.
-    const nameText = isBarcodeReq ? req.name || candidates[0]?.name || "" : pluName || effectiveQuery;
+    const nameText = isBarcodeReq ? req.name || candidates[0]?.name || "" : queryText;
     const resolvedFallbackText =
       fallbackText || (isBarcodeReq && candidates[0]?.name ? cleanQueryForTextSearch(candidates[0].name) : "");
-    const textCandidates =
+    let textCandidates =
       isBarcodeReq && resolvedFallbackText
-        ? searchProducts(db, resolvedFallbackText, { limit: 80, includeClubPromos, includeCoupons, sizeText: nameText })
+        ? searchProducts(db, resolvedFallbackText, { ...search, sizeText: nameText })
         : [];
     if (!candidates.length && textCandidates.length) candidates = textCandidates;
 
     const genericSource = isBarcodeReq ? resolvedFallbackText || candidates[0]?.name || "" : cleanQueryForTextSearch(effectiveQuery);
     const genericQuery = genericSource ? stripBrands(genericSource) : "";
     const hasBrand = Boolean(genericQuery && genericQuery !== normalizeText(genericSource));
-    const genericAll = hasBrand && !chainSpecificPlu ? searchProducts(db, genericQuery, { limit: 80, includeClubPromos, includeCoupons, sizeText: nameText }) : [];
+    let genericAll = hasBrand && !chainSpecificPlu ? searchProducts(db, genericQuery, { ...search, sizeText: nameText }) : [];
+    // The gate: only the food that was asked for goes on. The rest is kept to say why an item is missing.
+    const gateSource = isBarcodeReq ? req.name || resolvedFallbackText || candidates[0]?.name || "" : effectiveQuery;
+    const parsed = parseIntent(gateSource);
+    // Cleaning a PLU name or a synonym loses the "*" of a multipack: its size is read from the text as written.
+    const intent = isBarcodeReq ? { ...parsed, qualifiers: [] } : { ...parsed, size: extractQuerySize(queryText) ?? parsed.size };
+    const gate = makeGate(db, intent);
+    const seen = new Map();
+    const passes = (cand, c) => {
+      if (chainSpecificPlu || (isBarcodeReq && cand.barcode === rawQuery)) return true;
+      // A bare percentage or size names no food.
+      if (!isBarcodeReq && !/[a-zא-ת]/i.test(effectiveQuery)) return false;
+      const v = gate.verdict(cand, c);
+      if (v.verdict === "ok") return true;
+      if (!seen.has(c)) seen.set(c, new Map());
+      seen.get(c).set(cand.barcode, { cand: atChain(cand, c), ...v });
+      return false;
+    };
+    const gated = (list) => {
+      gate.load(list);
+      return list.filter((cand) => Object.keys(cand.prices).filter((c) => chains.includes(c)).map((c) => passes(cand, c)).includes(true));
+    };
+    candidates = gated(candidates);
+    textCandidates = gated(textCandidates);
+    genericAll = gated(genericAll);
+    const okChains = (cand) => Object.keys(cand.prices).filter((c) => passes(cand, c)).length;
+    // A flavour or a special form that was let through goes after a plain product.
+    const isExtra = (cand, c) => !chainSpecificPlu && Boolean(gate.verdict(cand, c).extra);
+    const plainAt = (list, c) => preferPlain(list, (cand) => isExtra(cand, c));
+
     const kindRank = kindRanker(genericSource || effectiveQuery);
-    const bestKind = preferredKind(kindRank, candidates);
+    const bestKind = preferPlain(preferredKind(kindRank, candidates), (cand) =>
+      Object.keys(cand.prices).filter((c) => chains.includes(c) && passes(cand, c)).every((c) => isExtra(cand, c)),
+    );
     const topScore = bestKind[0]?.score ?? 0;
     const topTier = bestKind.filter((c) => c.score >= Math.max(10, topScore - 25));
     const hasWeightedTop = isPlainProduceQuery && candidates.some((c) => c.isWeighted && c.score >= topScore - 40);
@@ -2882,11 +3116,11 @@ export function compareBasket(
               const bHas = ` ${normalizeText(b.name || "")} `.includes(` ${qSizeTok} `);
               if (aHas !== bHas) return aHas ? -1 : 1;
             }
-            return Object.keys(b.prices).length - Object.keys(a.prices).length || b.score - a.score || a.cheapestPrice - b.cheapestPrice;
+            return okChains(b) - okChains(a) || b.score - a.score || a.cheapestPrice - b.cheapestPrice;
           })[0]
         : anchorPool[0] ?? null;
 
-    const reqQuerySize = extractQuerySize(isBarcodeReq ? req.name || anchor?.name || "" : pluName || effectiveQuery);
+    const reqQuerySize = extractQuerySize(isBarcodeReq ? req.name || anchor?.name || "" : queryText);
     const retailSpiceMedian = (() => {
       if (!hasRetailSpice) return 0;
       const sizes = candidates
@@ -2900,8 +3134,9 @@ export function compareBasket(
     const targetIsMultipack = Boolean(anchor?.isMultipack || reqQuerySize?.isMultipack);
     const expandedSourceForBlock = expandPhraseSynonyms(normalizeText(genericSource || effectiveQuery));
     const sourceIsPlantDrink = asksForPlantDrink(genericSource || effectiveQuery);
+    const headWords = parseIntent(genericSource || effectiveQuery).headWords;
     const swapHardBlock = HARD_BLOCK_WORDS.filter(
-      (w) => !expandedSourceForBlock.includes(w) && !(sourceIsPlantDrink && w === "משקה"),
+      (w) => !expandedSourceForBlock.includes(w) && !allowWords.includes(w) && !headWords.includes(w) && !(sourceIsPlantDrink && w === "משקה"),
     );
     const CORE_FILLER = new Set(["g", "ml", "l", "kg", "יח", "ביג", "קרטון", "שקית", "בשקית", "בקבוק", "מארז", "שומן", "בתוספת", "דל", "קלוריות", "מוגז", "משקה", "גלילים"]);
     const sourceCoreTokens = normalizeText(genericQuery || genericSource)
@@ -2912,19 +3147,20 @@ export function compareBasket(
     const sourceWantsSmoked = SMOKED_QUAL_RE.test(expandedSourceForBlock);
     const sourceWantsSpicy = SPICY_QUAL_RE.test(expandedSourceForBlock);
     const sourceIsProcessed = PRODUCE_PROCESSED_RE.test(genericSource || effectiveQuery) || DAIRY_JAM_CIDER_RE.test(genericSource || effectiveQuery);
-    const isFreshProduceItem = (isPlainProduceQuery || FRESH_PRODUCE_RE.test(genericSource || "")) && !sourceIsProcessed && !isSpiceQuery && !reqProtein && !wantsFreshHerb;
+    const isFreshProduceItem = ((isPlainProduceQuery && intent.isProduce) || FRESH_PRODUCE_RE.test(genericSource || "")) && !sourceIsProcessed && !isSpiceQuery && !reqProtein && !wantsFreshHerb;
     const blockPercentOnSwap = (isFreshProduceItem || (isBarcodeReq && Boolean(genericSource))) && !/\d+(?:\.\d+)?\s*%/.test(genericSource || effectiveQuery);
 
-    const isCategoryCompatible = (cand, chainKey = null) => {
+    const isCategoryCompatible = (cand, chainKey = null, { offerOnly = false } = {}) => {
       if (isBarcodeReq && cand.barcode === rawQuery) return true;
       if (chainSpecificPlu) return false;
-      const candNorm = normalizeText(cand.name || "");
+      // A synonym ("רדיד אלומיניום" for "נייר כסף") shares no word with the query until written the same way.
+      const candNorm = canonText(cand.name || "");
       const padded = ` ${candNorm} `;
       if (swapHardBlock.some((w) => padded.includes(` ${w} `))) return false;
       if (!sourceWantsSmoked && SMOKED_QUAL_RE.test(candNorm)) return false;
       if (!sourceWantsSpicy && SPICY_QUAL_RE.test(candNorm)) return false;
       if (!sourceWantsWipes && WET_WIPE_RE.test(cand.name || "")) return false;
-      if (!isBarcodeReq && isFlavorOrToppingMatch(normReq, candNorm)) return false;
+      if (!isBarcodeReq && !headWords.length && isFlavorOrToppingMatch(normReq, candNorm)) return false;
       // Incompatible protein family lock (never swap fish <-> poultry <-> beef)
       if (reqProtein) {
         const candProtein = detectProteinFamily(cand.name || "");
@@ -2944,7 +3180,8 @@ export function compareBasket(
       // Sugar-free / Zero / Diet lock: never substitute regular sugary cola (e.g. RC Cola) for Coke Zero / Diet
       if (reqWantsZeroDiet && !cand.isZeroOrDiet && !ZERO_DIET_RE.test(candNorm)) return false;
       if (isFreshProduceItem) {
-        if (cand.baseKind !== "weight") return false;
+        // Lettuce sold per unit is offered when unsure of it, never silently dropped.
+        if (cand.baseKind !== "weight" && !offerOnly) return false;
         if (PRODUCE_PROCESSED_RE.test(cand.name || "") || DAIRY_JAM_CIDER_RE.test(cand.name || "")) return false;
       }
       if (blockPercentOnSwap && /\d+(?:\.\d+)?\s*%/.test(cand.name || "")) return false;
@@ -2981,7 +3218,7 @@ export function compareBasket(
         if (targetIsMultipack && !cand.isMultipack) return false;
         return true;
       }
-      const [lo, hi] = hasRetailSpice ? [0.35, 2.5] : reqQuerySize || isBarcodeReq || targetIsMultipack ? [0.7, 1.3] : [0.5, 2.0];
+      const [lo, hi] = hasRetailSpice ? [0.35, 2.5] : reqQuerySize || isBarcodeReq || targetIsMultipack ? [2 / 3, 4 / 3] : [0.5, 2.0];
       return areSizesCompatible(cand, anchorKind, anchorSize, { targetIsMultipack, lo, hi });
     };
 
@@ -2991,8 +3228,9 @@ export function compareBasket(
       if (relaxedAll === null) {
         const relaxedSource = isBarcodeReq ? resolvedFallbackText : effectiveQuery;
         relaxedAll = relaxedSource
-          ? searchProducts(db, relaxedSource, { limit: 80, includeClubPromos, includeCoupons, relaxed: true, sizeText: nameText })
+          ? searchProducts(db, relaxedSource, { ...search, relaxed: true, sizeText: nameText })
           : [];
+        relaxedAll = gated(relaxedAll);
       }
       return relaxedAll.filter((x) => x.prices?.[c]);
     };
@@ -3000,13 +3238,14 @@ export function compareBasket(
     const perChain = {};
     const chainMeta = {};
     for (const c of chains) {
-      let chainCands = candidates.filter((x) => x.prices?.[c]);
+      const here = (list) => list.filter((x) => x.prices?.[c] && passes(x, c)).map((x) => atChain(x, c));
+      let chainCands = here(candidates);
       const hadDirectBarcodeInChain = isBarcodeReq && chainCands.some((x) => x.barcode === rawQuery);
       if (!chainCands.length && textCandidates.length) {
-        chainCands = textCandidates.filter((x) => x.prices?.[c]);
+        chainCands = here(textCandidates);
       }
-      const genericCands = hasBrand ? genericAll.filter((x) => x.prices?.[c]) : [];
-      const relaxedCands = (!chainCands.length && !genericCands.length) || mode === "cheapest_alternative" ? getRelaxedForChain(c) : [];
+      const genericCands = hasBrand ? here(genericAll) : [];
+      const relaxedCands = (!chainCands.length && !genericCands.length) || mode === "cheapest_alternative" ? here(getRelaxedForChain(c)) : [];
       if (!chainCands.length && !genericCands.length) {
         chainCands = relaxedCands;
       }
@@ -3026,7 +3265,7 @@ export function compareBasket(
       addGood(relaxedCands);
       const goodChainCands = [...mergedMap.values()].filter((cand) => isCategoryCompatible(cand, c));
       const compatCands = goodChainCands.filter(sizeCompatible);
-      let pool = preferredKind(kindRank, compatCands.length ? compatCands : targetIsMultipack || isBarcodeReq ? [] : goodChainCands);
+      let pool = preferredKind(kindRank, compatCands.length ? compatCands : targetIsMultipack || isBarcodeReq || reqQuerySize ? [] : goodChainCands);
       if (wantsFreshHerb && pool.length) {
         // Strict 3-tier herb fallback: (1) fresh bunch/60-150g clamshell -> (2) retail dried jar/packet -> (3) weighted 1kg bulk
         const freshTier1 = pool.filter((cand) => {
@@ -3044,16 +3283,22 @@ export function compareBasket(
         }
       }
 
+      pool = plainAt(pool, c);
+
       let chosen = null;
+      let anchorHere = anchor?.prices?.[c] && passes(anchor, c) ? atChain(anchor, c) : null;
+      if (anchorHere && !(isBarcodeReq && anchor.barcode === rawQuery) && isExtra(anchor, c) && pool.some((x) => !isExtra(x, c))) {
+        anchorHere = null;
+      }
 
       if (mode === "exact" && isBarcodeReq) {
         // Strict exact mode for barcode queries: never insert cross-barcode fallback substitutes
         chosen =
-          (anchor && anchor.barcode === rawQuery && anchor.prices[c] ? anchor : null) ??
+          (anchorHere && anchorHere.barcode === rawQuery ? anchorHere : null) ??
           chainCands.find((x) => x.barcode === rawQuery && x.prices?.[c]) ??
           null;
-      } else if (mode === "exact" && anchor && !anchor.isWeighted && !hasWeightedTop && anchor.prices[c]) {
-        chosen = anchor;
+      } else if (mode === "exact" && anchor && !anchor.isWeighted && !hasWeightedTop && anchorHere) {
+        chosen = anchorHere;
       } else if (pool.length) {
         if (mode === "cheapest_alternative") {
           const inStockPool = pool.filter((x) => x.prices?.[c]?.inStock !== false);
@@ -3065,8 +3310,29 @@ export function compareBasket(
         }
       }
       // Ensure cheapest_alternative coverage is always a superset of exact (e.g. "פחיות סודה")
-      if (!chosen && mode === "cheapest_alternative" && anchor && anchor.prices?.[c] && !isBarcodeReq) {
-        chosen = anchor;
+      if (!chosen && mode === "cheapest_alternative" && anchorHere && !isBarcodeReq) {
+        chosen = anchorHere;
+      }
+      // Nothing yet: look through this chain alone, by every form of the noun and at any size.
+      if (!chosen && intent.noun && !chainSpecificPlu && !(mode === "exact" && isBarcodeReq)) {
+        const found = new Map();
+        for (const term of nounTerms(intent.noun)) {
+          const key = `${c}|${allowWords.join(",")}|${term}`;
+          if (!recallCache.has(key)) {
+            // Most generated forms are in no name of this chain; a search for one is not worth its cost.
+            const written = hasName.get(c, `%${normalizeText(term)}%`);
+            recallCache.set(key, written ? searchProducts(db, term, { ...search, chain: c }) : []);
+          }
+          for (const x of recallCache.get(key)) found.set(x.barcode, x);
+        }
+        gate.load([...found.values()]);
+        const recalled = plainAt(preferredKind(kindRank, here([...found.values()]).filter((x) => isCategoryCompatible(x, c) && sizeCompatible(x))), c);
+        const plain = recalled.filter((x) => !hasUnsolicitedSpecialty(x));
+        const best = plain.length ? plain : recalled;
+        if (best.length) {
+          pool = best;
+          chosen = mode === "cheapest_alternative" ? [...best].sort((a, b) => compareItemsForChain(a, b, c, qty))[0] : best[0];
+        }
       }
 
       const exactBarcodeMatch = Boolean(isBarcodeReq && chosen && chosen.barcode === rawQuery);
@@ -3248,6 +3514,10 @@ export function compareBasket(
         totals[c].missing.push(req.name || req.query);
       }
     }
+    const notPicked = {};
+    for (const c of chains) {
+      if (!perChain[c]) notPicked[c] = whyNotPicked([...(seen.get(c)?.values() ?? [])].filter((x) => isCategoryCompatible(x.cand, c, { offerOnly: x.verdict === "unconfirmed" && startsWithNoun(intent, x.cand.name) })), c, seen.has(c));
+    }
     const rowObj = {
       query: req.name || req.query,
       ...(isBarcodeReq ? { barcode: rawQuery } : {}),
@@ -3255,6 +3525,7 @@ export function compareBasket(
       ...(chainSpecificPlu ? { chainSpecificPlu: true } : {}),
       quantity: qty,
       perChain,
+      ...(Object.keys(notPicked).length ? { notPicked } : {}),
     };
     breakdown.push(rowObj);
     rawSelection.push({ rowObj, chainMeta });
@@ -3456,13 +3727,20 @@ export function compareBasket(
  * Find cheaper products doing the same job (strips brand names, compares effective price + unitPrice after promos/coupons).
  */
 export function findCheaperAlternatives(db, query, { chain, quantity = 1, includeClubPromos = false, includeCoupons = false, limit = 8 } = {}) {
-  const refs = searchProducts(db, query, { chain, limit: 3, includeClubPromos, includeCoupons });
-  const reference = refs[0];
+  const isBarcode = isUniversalBarcode(query);
+  const allowWords = isBarcode ? [] : parseIntent(query).allowWords;
+  const refs = searchProducts(db, isBarcode ? query : canonText(query), { chain, limit: 15, includeClubPromos, includeCoupons, allowWords, sizeText: isBarcode ? undefined : query });
+  const gateFor = (name) => makeGate(db, isBarcode ? { ...parseIntent(name), qualifiers: [] } : parseIntent(query));
+  const refGate = !isBarcode && gateFor(query);
+  const reference = isBarcode
+    ? refs[0]
+    : refs.find((x) => Object.keys(x.prices).some((c) => (!chain || c === chain) && refGate.verdict(x, c).verdict === "ok"));
   if (!reference) return { reference: null, genericQuery: stripBrands(query), alternatives: [] };
 
   const sizeText = /^\d{7,14}$/.test(query.trim()) ? reference.name : query;
   const genericQuery = stripBrands(sizeText);
-  const candidates = searchProducts(db, genericQuery, { chain, limit: 30, includeClubPromos, includeCoupons, sizeText });
+  const candidates = searchProducts(db, genericQuery, { chain, limit: 30, includeClubPromos, includeCoupons, allowWords, sizeText });
+  const gate = gateFor(reference.name);
 
   const calcNormEffUnitPrice = (lineTotal, item) => {
     if (item.isWeighted || item.unitMeasure === 'ק"ג') return round2(lineTotal / quantity);
@@ -3493,6 +3771,8 @@ export function findCheaperAlternatives(db, query, { chain, quantity = 1, includ
     if (reference.baseKind !== "unit" && cand.baseKind !== reference.baseKind) continue;
     for (const [c, pInfo] of Object.entries(cand.prices)) {
       if (chain && c !== chain) continue;
+      const judged = gate.verdict(cand, c);
+      if (judged.verdict !== "ok" || (judged.extra && !gate.verdict(reference, refChain).extra)) continue;
       const calc = computeBestLineTotal(pInfo.price, quantity, pInfo.promos ?? [], {
         includeClub: includeClubPromos,
         includeCoupons,

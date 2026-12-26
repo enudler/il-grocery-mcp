@@ -40,7 +40,7 @@ test("a version 4 database gets its stored names rebuilt", () => {
   db.close();
   const upgraded = initDb(file);
   assert.equal(upgraded.prepare("SELECT norm_name FROM prices").get().norm_name, "שמן זית כתית 750");
-  assert.equal(upgraded.prepare("PRAGMA user_version").get().user_version, 5);
+  assert.equal(upgraded.prepare("PRAGMA user_version").get().user_version, 6);
   upgraded.close();
 });
 
@@ -379,7 +379,11 @@ test("a mix of plant milks comes only when there is no plain one", () => {
 
 test("shortened olive oil is read in tuna and oil, but tuna, soap and labane are not oil", () => {
   gives("טונה בשמן זית", ["טונה בש.זית סטארקיסט80*3", "ק.נתחי טונה ש.זית צנצ160ג", "טונה בשזית 160 גרם"]);
-  gives("שמן זית", ["שמ.זית ארומה זית ירוק750", 'תרסיס ש.זית170מ"ל שקדיה', "שמן זית כתית"]);
+  gives("שמן זית", ["שמ.זית ארומה זית ירוק750", "שמן זית כתית"]);
+  // A spray is a special form: found when asked for, never for the plain oil.
+  gives("תרסיס שמן זית", ['תרסיס ש.זית170מ"ל שקדיה']);
+  const spray = dbWith({ shufersal: [{ barcode: "7290000060009", name: 'תרסיס ש.זית170מ"ל שקדיה', price: 9 }] });
+  for (const mode of MODES) assert.equal(cell(spray, { query: "שמן זית" }, mode), null, mode);
   gives("שמן קוקוס", ["שמן קוקוס מוצק"]);
   neverGives("שמן זית", [
     "טונה בש.זית סטארקיסט80*3", "ק.נתחי טונה ש.זית צנצ160ג", "פלמוליב מוצק ש.זית", "לאבנה ש.זית וזעתר", "זיתים ירוקים ש.זית",
@@ -387,15 +391,18 @@ test("shortened olive oil is read in tuna and oil, but tuna, soap and labane are
   for (const name of ["ק.נתחי טונה ש.זית צנצ160ג", "פלמוליב מוצק ש.זית", "לאבנה ש.זית וזעתר"]) gives(name, [name]);
 });
 
-test("sardines in olive oil: never vegetable oil, and an unnamed oil only after olive", () => {
+test("sardines in olive oil: never vegetable oil, and an unnamed oil is only offered", () => {
   neverGives("סרדינים בשמן זית", ["סרדין בשמן צמחי 90 ג", "סרדינים בשמן צמחי פו", "טונה בשמן זית", "סרדינים במים"]);
-  prefers("סרדינים בשמן זית", "סרדינים בשמן זית", "סרדין מרוקאי בשמן בד");
-  // One chain has olive oil and another does not say which oil: each still has its sardines.
+  // One chain has olive oil and another does not say which oil: those are offered there, not picked (MF-105).
   const db = dbWith({
     shufersal: [{ barcode: "7290000060001", name: "סרדינים בשמן זית", price: 12 }],
     rami_levy: [{ barcode: "7290000060002", name: "סרדין מרוקאי בשמן בד", price: 8 }],
   });
-  for (const mode of MODES) assert.equal(cell(db, { query: "סרדינים בשמן זית" }, mode, "rami_levy")?.barcode, "7290000060002", mode);
+  for (const mode of MODES) {
+    assert.equal(cell(db, { query: "סרדינים בשמן זית" }, mode, "rami_levy"), null, mode);
+    const [item] = compareBasket(db, [{ query: "סרדינים בשמן זית" }], { mode }).items;
+    assert.equal(item.notPicked.rami_levy.offered.barcode, "7290000060002", mode);
+  }
 });
 
 test("each chain's wording of a plant milk is found, beside other chains' fuller names", () => {
