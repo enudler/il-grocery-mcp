@@ -801,6 +801,8 @@ function inferSizeFromName(name) {
   return parsed ? { ...parsed, packCount: parsed.packCount ?? 1, perUnit: parsed.perUnit ?? parsed.size } : null;
 }
 
+const PIECE_UNIT_RE = /(?:^|[\s\d])ל?יח(?:ידה|ידות|['׳`])?(?=$|\s)|\b(?:units?|pcs)\b/i;
+
 /** Normalize unit size & per-unit price for fair comparisons across sizes. */
 export function normalizeUnit(row) {
   const price = Number(row.price) || 0;
@@ -944,7 +946,16 @@ export function normalizeUnit(row) {
 
   const safeUnitPrice = rawUp >= 0.05 && rawUp <= price * 20 ? rawUp : price;
   const safeMeasure = um || (isUnknownMeasure(uq) ? "" : uq) || "יחידה";
-  return { baseKind: "unit", baseSize: qty || 1, unitPrice: safeUnitPrice, unitMeasure: safeMeasure, isMultipack: nameHasMultipackCue };
+  // A quantity above 1 is a pack size only if it counts pieces: the feed's unit says so, or the name states the same count.
+  const countsPieces = PIECE_UNIT_RE.test(uqRaw || um) || (nameInfo?.kind === "unit" && nameInfo.size === qty);
+  return {
+    baseKind: "unit",
+    baseSize: qty || 1,
+    ...(qty > 1 && !countsPieces ? { sizeAssumed: true } : {}),
+    unitPrice: safeUnitPrice,
+    unitMeasure: safeMeasure,
+    isMultipack: nameHasMultipackCue,
+  };
 }
 
 /** Normalize promo minQty / discountRate / blended bundle price for "השני ב-X%" and single-unit leading-price promos. */
@@ -1512,7 +1523,18 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
     const anySolid = !anyExplicitVolume && bucketEntries.some((e) => /גבינ|מוצרלה|קוטג|לבנה|חמאה|יוגורט|דנונה|זיתים|קבנוס|שמנת|פסטה|במבה/.test(e.r.name) && !/משקה|חלב|ליטר|מ"?ל/.test(e.r.name));
     const anyMultipack = bucketEntries.some((e) => e.normUnit.isMultipack);
     const measurable = bucketEntries.filter((e) => e.normUnit.baseKind !== "unit" && e.normUnit.baseSize > 0);
-    if (!measurable.length) return bucketEntries[0].normUnit;
+    if (!measurable.length) {
+      // Piece counts: a stated count beats an assumed or missing one, then the majority, then the larger.
+      const units = bucketEntries.map((e) => e.normUnit);
+      const votes = (u) => units.filter((o) => o.baseSize === u.baseSize && !o.sizeAssumed === !u.sizeAssumed).length;
+      return units.sort(
+        (a, b) =>
+          Number(Boolean(a.sizeAssumed)) - Number(Boolean(b.sizeAssumed)) ||
+          Number(b.baseSize > 1) - Number(a.baseSize > 1) ||
+          votes(b) - votes(a) ||
+          b.baseSize - a.baseSize,
+      )[0];
+    }
 
     const groups = new Map();
     for (const { normUnit: u } of measurable) {
@@ -1766,10 +1788,12 @@ function annotateSizes(itemRows, eligible) {
       cell.packSize = packSize(cell);
     }
 
-    // Flag cross-chain size outliers (e.g. 150g packaged roast beef vs 1kg weighted deli = 6.67x)
-    const measurable = cells.filter((c) => isMeasurableKind(c.baseKind) && c.baseSize > 0);
-    if (measurable.length >= 2) {
-      const sizes = measurable.map((c) => c.baseSize).sort((a, b) => a - b);
+    // Flag cross-chain size outliers (e.g. 150g packaged roast beef vs 1kg weighted deli = 6.67x).
+    // The median is that of the compared chains, so a chain that is not compared cannot decide it.
+    const isSized = (c) => c && isMeasurableKind(c.baseKind) && c.baseSize > 0;
+    const measurable = cells.filter(isSized);
+    const sizes = eligible.map((c) => row.perChain[c]).filter(isSized).map((c) => c.baseSize).sort((a, b) => a - b);
+    if (sizes.length && measurable.length >= 2) {
       const median = sizes[Math.floor(sizes.length / 2)];
       for (const cell of measurable) {
         const ratio = cell.baseSize / median;
@@ -1806,6 +1830,15 @@ function annotateSizes(itemRows, eligible) {
 }
 
 const adjustedLine = (cell) => cell.sizeAdjustedLineTotal ?? cell.lineTotal;
+
+/** What `cell` would cost in the pack size of `target`, or null when the two cannot be compared. Reads only these two. */
+function lineAtSizeOf(cell, target) {
+  if (sameProduct([cell, target])) return cell.lineTotal;
+  if (!hasKnownSize(cell) || !hasKnownSize(target) || !compatibleKinds(sizeKind(cell), sizeKind(target))) return null;
+  const ratio = sizeOf(target) / sizeOf(cell);
+  if (isMeasurableKind(sizeKind(cell)) && (ratio > 3 || ratio < 1 / 3)) return null;
+  return round2(cell.lineTotal * ratio);
+}
 
 const listSome = (entries) =>
   entries.length > NOTE_LIST_MAX
@@ -2565,8 +2598,6 @@ export function compareBasket(
   const deliveryRanked = rankedChains.filter((c) => c.onlineDelivery);
   const bestSingle = deliveryRanked.find((c) => c.chain === cheapestChain) ?? deliveryRanked[0];
   if (cheapestChain && bestSingle && deliveryRanked.length >= 2 && items.length >= 3) {
-    // Same rows and same reference sizes as the ranking above (annotating again changes nothing).
-    const sizes = annotateSizes(breakdown, rankedChains.filter((c) => c.comparedLandedTotal !== null).map((c) => c.chain));
     const topCandidates = deliveryRanked.slice(0, 5).filter((c) => c.matched >= Math.ceil(items.length * 0.7));
     for (let i = 0; i < topCandidates.length; i++) {
       for (let j = i + 1; j < topCandidates.length; j++) {
@@ -2574,16 +2605,18 @@ export function compareBasket(
         const c2 = topCandidates[j].chain;
         let sum1 = 0;
         let sum2 = 0;
-        let adjustedSum = 0;
+        // What the single store's matching lines would cost in the pack sizes the split buys, minus what they cost.
+        let packAdjustment = 0;
         let matched = 0;
         const pick1 = [];
         const pick2 = [];
         let incompatible = false;
-        for (const [rowIdx, row] of breakdown.entries()) {
+        for (const row of breakdown) {
           const p1 = row.perChain[c1];
           const p2 = row.perChain[c2];
+          const p1AtP2 = p1 && p2 ? lineAtSizeOf(p1, p2) : null;
           if (p1 && p2) {
-            if (sizes[rowIdx].problem || sizeProblem([p1, p2])) {
+            if (p1AtP2 === null) {
               incompatible = true;
               break;
             }
@@ -2599,16 +2632,22 @@ export function compareBasket(
               }
             }
           }
-          if (p1 && (!p2 || adjustedLine(p1) <= adjustedLine(p2))) {
+          let picked = null;
+          if (p1 && (!p2 || p1AtP2 <= p2.lineTotal)) {
+            picked = p1;
             sum1 += p1.lineTotal;
-            adjustedSum += adjustedLine(p1);
             pick1.push(row.query);
             matched++;
           } else if (p2) {
+            picked = p2;
             sum2 += p2.lineTotal;
-            adjustedSum += adjustedLine(p2);
             pick2.push(row.query);
             matched++;
+          }
+          const single = row.perChain[bestSingle.chain];
+          // Packs that cannot be compared may add to the split's cost, never to its saving.
+          if (single && picked) {
+            packAdjustment += (lineAtSizeOf(single, picked) ?? Math.min(single.lineTotal, picked.lineTotal)) - single.lineTotal;
           }
         }
         if (incompatible) continue;
@@ -2619,9 +2658,7 @@ export function compareBasket(
           const splitLanded = round2(sum1 + sum2 + quote1.estimatedDeliveryFee + quote2.estimatedDeliveryFee);
           const netSavings = Math.round((bestSingle.landedTotal - splitLanded) * 100) / 100;
           // A saving that only comes from smaller packs is no saving.
-          const adjustedSavings = round2(
-            bestSingle.sizeAdjustedLandedTotal - adjustedSum - quote1.estimatedDeliveryFee - quote2.estimatedDeliveryFee,
-          );
+          const adjustedSavings = round2(netSavings + packAdjustment);
           if (netSavings >= 25 && adjustedSavings >= 25 && (!splitBasketTip || netSavings > splitBasketTip.netSavings)) {
             splitBasketTip = {
               chains: [c1, c2],

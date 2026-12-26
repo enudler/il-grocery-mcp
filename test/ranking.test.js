@@ -270,3 +270,56 @@ test("a live cart line keeps its own pack size, not the searched product's", () 
   assert.equal(unsized.items[0].perChain.rami_levy.packSize, "unknown");
   assert.equal(unsized.cheapestChain, null);
 });
+
+test("a chain that is not compared cannot make the compared packs a mismatch", () => {
+  const cell = (i, baseSize) => ({ barcode: code(i), baseKind: "weight", baseSize, lineTotal: 10 });
+  const rows = [
+    { query: "rice", perChain: { a: cell(1, 1000), b: cell(2, 1000), c: cell(3, 150), d: cell(4, 150), e: cell(5, 150) } },
+    { query: "other", perChain: { a: cell(6, 500), b: cell(6, 500), c: null, d: null, e: null } },
+  ];
+  const chain = (name, matched) => ({ chain: name, total: 10 * matched, landedTotal: 10 * matched + FEE, matched });
+  const res = rankChains([chain("a", 2), chain("b", 2), chain("c", 1), chain("d", 1), chain("e", 1)], rows, 2);
+  assert.ok(res.cheapestChain);
+  assert.equal(res.commonItemsCount, 2);
+  assert.equal(rows[0].perChain.a.sizeMismatch, undefined);
+  assert.equal(rows[0].perChain.b.sizeMismatch, undefined);
+  assert.equal(rows[0].perChain.c.sizeMismatch, true);
+});
+
+test("an egg carton's count does not depend on which feed came first", () => {
+  const egg = (name) => [{ barcode: code(1), name, price: 12 }];
+  const bare = egg("ביצים גדולות");
+  const counted = egg("ביצים גדולות 12 יחידות");
+  for (const chains of [
+    { shufersal: bare, rami_levy: counted },
+    { shufersal: counted, rami_levy: bare },
+  ]) {
+    const res = compareBasket(dbWith(chains), [{ query: code(1), quantity: 1 }]);
+    for (const c of Object.values(res.items[0].perChain).filter(Boolean)) assert.equal(c.packSize, "12 units");
+  }
+});
+
+test("a quantity with an unknown measure is not a known size unless the unit counts pieces", () => {
+  const herbs = (fields) => normalizeUnit({ name: "עשבי תיבול", price: 10, quantity: 100, ...fields });
+  assert.equal(packSize(herbs({ unit_qty: "לא ידוע" })), "unknown");
+  assert.equal(packSize(herbs({ unit_qty: "לא ידוע", unit_measure: "יחידה" })), "unknown");
+  assert.equal(packSize(herbs({ unit_qty: "מטרים" })), "unknown");
+  assert.equal(packSize(herbs({})), "unknown");
+  for (const unit of ["יחידה", "יחידות", "יח'"]) assert.equal(packSize(herbs({ unit_qty: unit })), "100 units", unit);
+  assert.equal(packSize(herbs({ unit_measure: "יחידה" })), "100 units");
+});
+
+test("a third chain does not remove the split tip of two others", () => {
+  const names = ["קפה בשקית", "אורז בסמטי", "שמן זית"];
+  const make = (first, prices) =>
+    names.map((name, i) => ({ barcode: code(first + i), name: i === 0 ? name : `${name} 1000 גרם`, price: prices[i] }));
+  const items = names.map((query) => ({ query, quantity: 1 }));
+  const two = { shufersal: make(10, [100, 20, 21]), rami_levy: make(10, [20, 100, 20]) };
+  const before = compareBasket(dbWith(two), items).splitBasketTip;
+  assert.ok(before);
+  const res = compareBasket(dbWith({ ...two, keshet: make(30, [900, 900, 900]) }), items);
+  assert.equal(res.items[0].sizeUnknown, true);
+  // The third chain may change which single store wins, but not what the pair can do together.
+  assert.deepEqual(res.splitBasketTip?.chains, before.chains);
+  assert.equal(res.splitBasketTip.splitLandedTotal, before.splitLandedTotal);
+});
