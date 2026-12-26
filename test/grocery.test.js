@@ -997,7 +997,7 @@ test("P0 #1-#5: short PLU guard, swap/betterUnitValue, exactBarcodeMatch in chea
   assert.equal(olives.prices.shufersal.unitPrice, Math.round((18.9 / 340) * 100 * 100) / 100);
   assert.equal(olives.prices.tiv_taam.unitPrice, Math.round((15.9 / 340) * 100 * 100) / 100);
 
-  // P0 #5: bestCoverageChain (tiv_taam: 2/2 matched, most expensive) is separated from cheapestChain (keshet: lowest commonItemsLandedTotal)
+  // P0 #5: a chain with half the basket (keshet: 1/2) is never the cheapest, however low its price
   const covComp = compareBasket(
     db,
     [
@@ -1007,9 +1007,9 @@ test("P0 #1-#5: short PLU guard, swap/betterUnitValue, exactBarcodeMatch in chea
     { mode: "exact" },
   );
   assert.equal(covComp.bestCoverageChain, "tiv_taam");
-  assert.equal(covComp.cheapestCommonChain, "keshet");
-  assert.equal(covComp.cheapestChain, "keshet");
-  assert.ok(covComp.cheapestChainNote);
+  assert.equal(covComp.cheapestCommonChain, "tiv_taam");
+  assert.equal(covComp.cheapestChain, "tiv_taam");
+  assert.match(covComp.cheapestChainNote, /keshet \(1 of 2 items\).* not compared/);
 });
 
 test("P0 #7, P1 #8, P2 #10: deterministic unit normalization, equivalent_alternative, same-store multipack fallback, and shipping promo filter", async () => {
