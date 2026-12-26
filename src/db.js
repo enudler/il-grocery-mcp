@@ -1530,8 +1530,33 @@ const promoNoteFor = (reason, description, minPurchaseAmt) => ({
 
 const BUNDLE_CUE_RE = /(?:\d+\s*(?:יח'?|יחידות|ק"?ג)?\s*ב-?\s*\d+|בקניי?ת\s*\d+|זוג\s+ב|שלישיי?ה\s+ב|רביעיי?ה\s+ב|1\s*\+\s*1|השני)/;
 
+const AMOUNT_OFF_RE = /ש"ח\s*הנחה/;
+// "250ב20": grams, then their price.
+const GRAMS_FOR_PRICE_RE = /(?<![\d.])(\d+)\s*(?:גרם|גר['׳]?|ג['׳])?\s*ב-?\s*(\d+(?:\.\d+)?)(?![\d.%])/g;
+
+/**
+ * A weighed item's minimum below 1 kg can come with the price of that minimum instead of a price per kilo.
+ * Returns the promotion priced per kilo, with the stored total in `minQtyTotal`; other rows are returned as they are.
+ */
+function perKiloPromo(p, { price, weighted }) {
+  const { minQty, discountedPrice: stored } = p;
+  if (!weighted || p.minQtyTotal || !(price > 0 && minQty > 0 && minQty < 1) || !(stored > 0) || isPlaceholderPrice(stored)) return p;
+  const desc = String(p.description || "");
+  if (AMOUNT_OFF_RE.test(desc) || voucherAmountOf(desc) || parsePayFor(desc)) return p;
+  const perKilo = stored / minQty;
+  // The two other fields that say what a kilo costs on sale.
+  const references = [p.discountedPricePerMida, p.discountRate > 0 && p.discountRate < 100 ? price * (1 - p.discountRate / 100) : 0];
+  const agrees = (value) => references.some((ref) => ref > 0 && Math.abs(value - ref) <= ref * 0.04);
+  if (agrees(stored)) return p;
+  const stated = () =>
+    [...desc.matchAll(GRAMS_FOR_PRICE_RE)].some((m) => Math.abs(m[1] - minQty * 1000) < 0.5 && Math.abs(m[2] - stored) < 0.005);
+  if (!agrees(perKilo) && !stated()) return p;
+  return { ...p, discountedPrice: round2(perKilo), minQtyTotal: stored };
+}
+
 /** Normalize promo minQty / discountRate / blended bundle price for "השני ב-X%" and single-unit leading-price promos. */
-export function normalizePromo(p, { price = 0, consensus = null, rowIsWeighted = false } = {}) {
+export function normalizePromo(promo, { price = 0, consensus = null, rowIsWeighted = false } = {}) {
+  const p = perKiloPromo(promo ?? {}, { price, weighted: rowIsWeighted });
   const desc = String(p?.description || "");
   const minQty = p.minQty > 0 ? p.minQty : 1;
   const voucherAmount = voucherAmountOf(desc);
@@ -1619,10 +1644,7 @@ export function computeBestLineTotal(
     const isOnePlusOne = minQty === 2 && /1\s*\+\s*1|אחד\s*\+\s*אחד/.test(desc);
     const isSecondItem = minQty === 2 && /(?:ה?שני|ה-?2)\s*(?:ב|מתנה|חינם)/.test(desc);
     const payFor = parsePayFor(desc);
-    // Any "ב N" but a bare 1 keeps a rewardType 3 row from being an amount off, even where it is not read as a price.
-    const hasPriceWords = [...desc.matchAll(TARGET_PRICE_RE)].some((x) => x[2] || Number(x[1]) !== 1);
-    const isAmountOff =
-      (/ש"ח\s*הנחה/.test(desc) && statedTargetPrice(desc) === null) || (p.rewardType === 3 && !hasPriceWords);
+    const isAmountOff = AMOUNT_OFF_RE.test(desc) && statedTargetPrice(desc) === null;
 
     if (payFor) {
       // The feed's price fields are ignored: they can be placeholders.
@@ -1663,7 +1685,7 @@ export function computeBestLineTotal(
         // Guard against XML feeds that store the *discount amount* instead of the final target price
         let effPrice = p.discountedPrice;
         const targetPrice = statedTargetPrice(desc);
-        if (targetPrice > 0 && targetPrice < unitPrice && Math.abs(unitPrice - effPrice - targetPrice) < 0.05) {
+        if (!p.minQtyTotal && targetPrice > 0 && targetPrice < unitPrice && Math.abs(unitPrice - effPrice - targetPrice) < 0.05) {
           effPrice = targetPrice;
         }
         candidate = evalQty * effPrice;
@@ -1697,7 +1719,7 @@ export function computeBestLineTotal(
     if (isRestrictedPromo(p)) continue;
     if (p.clubOnly && !includeClub) continue;
     if (p.isCoupon && !includeCoupons) continue;
-    let effPromo = normalizePromo(p);
+    let effPromo = perKiloPromo(normalizePromo(p), { price: unitPrice, weighted });
     const desc = effPromo.description || "";
     if (effPromo.requiresVoucher) {
       const priceWithVoucher = round2(unitPrice - effPromo.voucherAmount);
@@ -1742,10 +1764,10 @@ export function computeBestLineTotal(
     }
 
     // MaxQty counts units; RedemptionLimit counts redemptions (a weighted item's nominal MinQty counts as 1 unit,
-    // but a "buy X pay for Y" redemption is X).
+    // but a redemption of "buy X pay for Y", or of a price for the minimum weight, is that quantity).
     const caps = [];
     if (effPromo.maxQty > 0) caps.push(Math.max(effPromo.maxQty, minQty));
-    if (effPromo.redemptionLimit > 0) caps.push(effPromo.redemptionLimit * (payFor || minQty >= 1 ? minQty : 1));
+    if (effPromo.redemptionLimit > 0) caps.push(effPromo.redemptionLimit * (payFor || effPromo.minQtyTotal || minQty >= 1 ? minQty : 1));
     const promoQty = caps.length ? Math.min(qty, ...caps) : qty;
     const saleCost = evalPromoAtQty(effPromo, promoQty, Math.round(unitPrice * promoQty * 100) / 100);
     let candidate = saleCost;

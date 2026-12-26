@@ -12,6 +12,7 @@ import {
   findDeals,
   initDb,
   isDummyPromoSku,
+  normalizePromo,
   normalizeUnit,
   parsePayFor,
   searchProducts,
@@ -316,7 +317,6 @@ test('an amount off stays one when the name says "3 ב 1"', () => {
   for (const promo of [
     { description: 'אבקה 3 ש"ח הנחה' },
     { description: 'אבקה 3 ב 1 - 3 ש"ח הנחה' },
-    { description: "אבקה 3 ב 1", rewardType: 3 },
   ]) {
     assert.equal(line(15.9, 1, { ...promo, discountedPrice: 3 }).lineTotal, 12.9, promo.description);
   }
@@ -330,19 +330,90 @@ test('"ב N" without a currency is a price only in the form of an offer', () => 
   assert.equal(total("אבקה ב 3 - מגוון"), 3);
   assert.equal(total('אבקה ב 3 ש"ח'), 3);
   assert.equal(line(25, 1, { description: "שמפו ב 10", discountedPrice: 15 }).lineTotal, 10);
-  // A price with agorot is not taken for an amount off.
+  // A price with agorot is read as one.
   assert.equal(line(15.9, 1, { description: "אבקה ב 12.90 מגוון", discountedPrice: 12.9, rewardType: 3 }).lineTotal, 12.9);
 });
 
-test('words after "ב N" do not turn a rewardType 3 price into an amount off', () => {
-  for (const [description, regular] of [
+test("a rewardType 3 price is the price, not an amount off", () => {
+  for (const [description, regular, stored = 10] of [
+    ["אבקת כביסה 3 ב 1", 15.9, 14.9],
+    ["אבקה 3 ב 1", 15.9, 3],
     ["שמפו ב 10 מגוון", 25],
     ["שמפו ב 10 מגוון", 15.9],
     ["שמפו ב 10 מוגבל ל-2", 15.9],
     ["שמפו ב 10 לחברי מועדון", 15.9],
   ]) {
-    assert.equal(line(regular, 1, { description, discountedPrice: 10, rewardType: 3 }).lineTotal, 10, `${description} at ${regular}`);
+    assert.equal(line(regular, 1, { description, discountedPrice: stored, rewardType: 3 }).lineTotal, stored, `${description} at ${regular}`);
   }
+});
+
+test("RewardType is read from the item, then from the header", () => {
+  const xml = (header, item) =>
+    `<Root><Promotions><Promotion><PromotionID>1</PromotionID><PromotionDescription>מבצע</PromotionDescription>${header}` +
+    `<PromotionItems><PromotionItem><ItemCode>1</ItemCode>${item}<DiscountedPrice>5</DiscountedPrice></PromotionItem></PromotionItems></Promotion></Promotions></Root>`;
+  const type = (...args) => parsePromoXml(xml(...args))[0].rewardType;
+  assert.equal(type("", "<RewardType>3</RewardType>"), 3);
+  assert.equal(type("<RewardType>1</RewardType>", "<RewardType>3</RewardType>"), 3);
+  assert.equal(type("<RewardType>2</RewardType>", ""), 2);
+});
+
+// Weighed rows where the stored price is for the minimum weight: [text, per kg, minQty, stored, fields, right per kg]
+const MINIMUM_TOTALS = [
+  ["250ב20 פסטרמות במשקל", 96, 0.25, 20, { discountedPricePerMida: 80 }, 80],
+  ["300ב22 פסטרמה/חזה הודו במשקל", 106, 0.3, 22, {}, 73.33],
+  ["200ב30 גבינת גאודה עיזים", 159, 0.2, 30, {}, 150],
+  ["נקניק סלמי תה", 60, 0.3, 17, { discountRate: 5.55 }, 56.67],
+];
+
+test("a weighed price for a minimum below 1 kg is turned into a price per kilo", () => {
+  for (const [description, price, minQty, discountedPrice, fields, perKilo] of MINIMUM_TOTALS) {
+    const promo = { description, minQty, discountedPrice, ...fields };
+    const atMinimum = line(price, minQty, promo, { weighted: true });
+    assert.equal(atMinimum.lineTotal, discountedPrice, description);
+    assert.equal(atMinimum.appliedPromo.discountedPrice, perKilo, description);
+    assert.equal(line(price, 1, promo, { weighted: true }).lineTotal, perKilo, description);
+    // Converting an already converted promotion changes nothing.
+    const normalized = normalizePromo(promo, { price, rowIsWeighted: true });
+    assert.equal(normalized.discountedPrice, perKilo, description);
+    assert.equal(line(price, 1, normalized, { weighted: true }).lineTotal, perKilo, description);
+  }
+  // One redemption is the minimum weight.
+  const limited = { description: "250ב20", minQty: 0.25, discountedPrice: 20, redemptionLimit: 1 };
+  assert.equal(line(96, 1, limited, { weighted: true }).lineTotal, 92);
+});
+
+test("a weighed price that is already per kilo stays", () => {
+  for (const [description, price, minQty, discountedPrice, fields] of [
+    ["פסטרמה במשקל", 96, 0.25, 80, { discountedPricePerMida: 80 }],
+    ["סלמי במשקל", 60, 0.3, 50, { discountRate: 16.67 }],
+    ["גבינה במשקל", 159, 0.2, 30, {}],
+    ["300ב30 גבינה", 159, 0.2, 30, {}],
+    ["200ב30 גבינה", 159, 0.2, 30, { discountedPricePerMida: 30 }],
+  ]) {
+    const r = line(price, 1, { description, minQty, discountedPrice, ...fields }, { weighted: true });
+    assert.equal(r.lineTotal, discountedPrice, description);
+  }
+});
+
+test("search and deals show a price for the minimum per kilo and with its true discount", () => {
+  const db = initDb(":memory:");
+  upsertChainPrices(db, {
+    chain: "keshet",
+    storeId: "1",
+    fileName: "p.gz",
+    items: [{ barcode: "101", name: "פסטרמה במשקל", price: 96, isWeighted: true, unitQty: "קילוגרם", quantity: 1 }],
+  });
+  upsertChainPromos(db, {
+    chain: "keshet",
+    storeId: "1",
+    promos: [{ promoId: "1", barcode: "101", description: "250ב20 פסטרמות במשקל", minQty: 0.25, discountedPrice: 20, discountedPricePerMida: 80 }],
+  });
+  const [deal] = findDeals(db);
+  assert.equal(deal.minQty, 0.25);
+  assert.equal(deal.promoTotal, 20);
+  assert.equal(deal.discountPercent, 17);
+  const [found] = searchProducts(db, "פסטרמה");
+  assert.equal(found.prices.keshet.promos[0].discountedPrice, 80);
 });
 
 test('"3 ב 1" is not a price', () => {

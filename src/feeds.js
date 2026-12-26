@@ -367,7 +367,6 @@ export function parsePromoXml(xml, now = new Date()) {
 
     const clubIds = [...headerBlock.matchAll(/<ClubID>([\s\S]*?)<\/ClubID>/gi)].map((x) => unescapeXml(x[1]).trim());
     const clubOnly = clubIds.length > 0 && !clubIds.some((c) => c === "" || c === "0" || /^0\s*-/.test(c)) ? 1 : 0;
-    const rewardType = parseInt(tagVal(headerBlock, "RewardType"), 10) || 0;
     let minPurchaseAmt =
       parseFloat(
         tagVal(headerBlock, "MinimumOrderAmount") ||
@@ -401,6 +400,8 @@ export function parsePromoXml(xml, now = new Date()) {
       const discountedPricePerMida = parseFloat(tagVal(ib, "DiscountedPricePerMida")) || pDiscMida;
       let discountRate = parseFloat(tagVal(ib, "DiscountRate")) || pDiscRate;
       if (discountRate > 100 && discountRate <= 10000) discountRate /= 100;
+      // The files put RewardType on each item; the header is the fallback.
+      const rewardType = parseInt(tagVal(ib, "RewardType") || tagVal(headerBlock, "RewardType"), 10) || 0;
       const isGiftOrComp = /פיצוי|במתנה|קופון\s+מתנה/.test(description) && !/1\s*\+\s*1|אחד\s*\+\s*אחד|השני|ה-?2/.test(description);
       const isOnePlusOne = !isGiftOrComp && minQty === 2 && /1\s*\+\s*1|אחד\s*\+\s*אחד|מתנה|חינם/.test(description);
       if (!(discountedPrice > 0) && !(discountedPricePerMida > 0) && !(discountRate > 0 && discountRate <= 100) && !isOnePlusOne) continue;
