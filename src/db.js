@@ -867,6 +867,8 @@ function inferSizeFromName(name) {
   return parsed ? { ...parsed, packCount: parsed.packCount ?? 1, perUnit: parsed.perUnit ?? parsed.size } : null;
 }
 
+const PIECE_UNIT_RE = /(?:^|[\s\d])ל?יח(?:ידה|ידות|['׳`])?(?=$|\s)|\b(?:units?|pcs)\b/i;
+
 /** Normalize unit size & per-unit price for fair comparisons across sizes. */
 export function normalizeUnit(row) {
   const price = Number(row.price) || 0;
@@ -910,10 +912,12 @@ export function normalizeUnit(row) {
 
   // Egg cartons: always baseKind="unit", baseSize=<egg count> (never match egg noodles like "איטריות ביצים 454 גרם"!)
   if (isActualEggCarton(name)) {
-    const eggCnt = nameInfo?.kind === "unit" && nameInfo.size >= 4 ? nameInfo.size : qty >= 4 && qty <= 60 ? Math.round(qty) : 12;
+    const knownCnt = nameInfo?.kind === "unit" && nameInfo.size >= 4 ? nameInfo.size : qty >= 4 && qty <= 60 ? Math.round(qty) : null;
+    const eggCnt = knownCnt ?? 12;
     return {
       baseKind: "unit",
       baseSize: eggCnt,
+      ...(knownCnt === null ? { sizeAssumed: true } : {}),
       unitPrice: round2(price / eggCnt),
       unitMeasure: "יחידה",
       isMultipack: true,
@@ -1008,7 +1012,16 @@ export function normalizeUnit(row) {
 
   const safeUnitPrice = rawUp >= 0.05 && rawUp <= price * 20 ? rawUp : price;
   const safeMeasure = um || (isUnknownMeasure(uq) ? "" : uq) || "יחידה";
-  return { baseKind: "unit", baseSize: qty || 1, unitPrice: safeUnitPrice, unitMeasure: safeMeasure, isMultipack: nameHasMultipackCue };
+  // A quantity above 1 is a pack size only if it counts pieces: the feed's unit says so, or the name states the same count.
+  const countsPieces = PIECE_UNIT_RE.test(uqRaw || um) || (nameInfo?.kind === "unit" && nameInfo.size === qty);
+  return {
+    baseKind: "unit",
+    baseSize: qty || 1,
+    ...(qty > 1 && !countsPieces ? { sizeAssumed: true } : {}),
+    unitPrice: safeUnitPrice,
+    unitMeasure: safeMeasure,
+    isMultipack: nameHasMultipackCue,
+  };
 }
 
 /** Normalize promo minQty / discountRate / blended bundle price for "השני ב-X%" and single-unit leading-price promos. */
@@ -1586,7 +1599,18 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
     const anySolid = !anyExplicitVolume && bucketEntries.some((e) => /גבינ|מוצרלה|קוטג|לבנה|חמאה|יוגורט|דנונה|זיתים|קבנוס|שמנת|פסטה|במבה/.test(e.r.name) && !/משקה|חלב|ליטר|מ"?ל/.test(e.r.name));
     const anyMultipack = bucketEntries.some((e) => e.normUnit.isMultipack);
     const measurable = bucketEntries.filter((e) => e.normUnit.baseKind !== "unit" && e.normUnit.baseSize > 0);
-    if (!measurable.length) return bucketEntries[0].normUnit;
+    if (!measurable.length) {
+      // Piece counts: a stated count beats an assumed or missing one, then the majority, then the larger.
+      const units = bucketEntries.map((e) => e.normUnit);
+      const votes = (u) => units.filter((o) => o.baseSize === u.baseSize && !o.sizeAssumed === !u.sizeAssumed).length;
+      return units.sort(
+        (a, b) =>
+          Number(Boolean(a.sizeAssumed)) - Number(Boolean(b.sizeAssumed)) ||
+          Number(b.baseSize > 1) - Number(a.baseSize > 1) ||
+          votes(b) - votes(a) ||
+          b.baseSize - a.baseSize,
+      )[0];
+    }
 
     const groups = new Map();
     for (const { normUnit: u } of measurable) {
@@ -1670,6 +1694,7 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
       isWeighted: entryIsWeighted,
       baseKind: consensus.baseKind,
       baseSize: consensus.baseSize,
+      ...(consensus.sizeAssumed ? { sizeAssumed: true } : {}),
       isMultipack: Boolean(consensus.isMultipack),
       unitMeasure: consensus.unitMeasure,
       ...(isNonAlc ? { isNonAlcoholic: true } : {}),
@@ -1778,58 +1803,274 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
 }
 
 const belowMinLast = (a, b) => Number(a.belowMinOrder === true) - Number(b.belowMinOrder === true);
-const byLanded = (a, b) => belowMinLast(a, b) || a.landedTotal - b.landedTotal || a.total - b.total;
+
+/** A chain is compared on price only when it matched at least this share of the best chain's count. */
+export const NEAR_TOP_COVERAGE = 0.8;
+/** A winner needs at least this share of the basket to be comparable across the compared chains. */
+export const MIN_SHARED = 0.5;
+const NOTE_LIST_MAX = 5;
+
+const sizeKind = (cell) => (cell.weighted ? "weight" : cell.baseKind);
+const sizeOf = (cell) => (cell.weighted ? 1000 : cell.baseSize);
+
+/** Whether the pack size is really known: never an assumed count, never the single-"unit" fallback. */
+export function hasKnownSize(cell) {
+  if (cell.weighted) return true;
+  if (cell.sizeAssumed || !(cell.baseSize > 0)) return false;
+  if (cell.baseKind === "unit") return cell.baseSize > 1;
+  return isMeasurableKind(cell.baseKind) || cell.baseKind === "count";
+}
+
+const compatibleKinds = (a, b) => a === b || (isMeasurableKind(a) && isMeasurableKind(b));
+
+function formatSize(kind, size) {
+  if (kind === "weight") return size >= 1000 ? `${round2(size / 1000)} kg` : `${round2(size)} g`;
+  if (kind === "volume") return size >= 1000 ? `${round2(size / 1000)} l` : `${round2(size)} ml`;
+  return `${size} ${kind === "count" ? "rolls" : "units"}`;
+}
+
+/** The pack size of a cell, as shown to the user. */
+export function packSize(cell) {
+  if (cell.weighted) return "per kg (weighed)";
+  return hasKnownSize(cell) ? formatSize(cell.baseKind, cell.baseSize) : "unknown";
+}
+
+/** The same universal barcode everywhere. Short PLUs are chain-specific, so they never count. */
+const sameProduct = (cells) => cells.every((c) => isUniversalBarcode(c.barcode) && c.barcode === cells[0].barcode);
+
+/** Why cells cannot be compared on price: "unknown" or "mismatch" sizes, or null when they can. */
+function sizeProblem(cells) {
+  if (cells.length < 2 || sameProduct(cells)) return null;
+  if (cells.some((c) => !hasKnownSize(c))) return "unknown";
+  if (cells.some((c) => c.sizeMismatch || !compatibleKinds(sizeKind(c), sizeKind(cells[0])))) return "mismatch";
+  return null;
+}
 
 /**
- * Rank chain entries and pick the cheapest. Coverage comes first; at equal coverage a basket below
- * a known minimum order ranks after the others. Sorts `chains` and sets their commonItems* fields.
+ * Annotate every cell with its pack size, and with what the ranking of the `eligible` chains needs:
+ * size mismatches, unknown sizes and size-adjusted line totals. Safe to run again after cells change.
+ * Returns one `{ problem, reference }` per row.
+ */
+function annotateSizes(itemRows, eligible) {
+  return itemRows.map((row) => {
+    const cells = Object.values(row.perChain).filter(Boolean);
+    delete row.sizeMismatch;
+    delete row.sizeUnknown;
+    for (const cell of cells) {
+      delete cell.sizeMismatch;
+      delete cell.sizeRatioVsMedian;
+      delete cell.sizeUnknown;
+      delete cell.sizeAdjustedLineTotal;
+      cell.packSize = packSize(cell);
+    }
+
+    // Flag cross-chain size outliers (e.g. 150g packaged roast beef vs 1kg weighted deli = 6.67x).
+    // The median is that of the compared chains, so a chain that is not compared cannot decide it.
+    const isSized = (c) => c && isMeasurableKind(c.baseKind) && c.baseSize > 0;
+    const measurable = cells.filter(isSized);
+    const sizes = eligible.map((c) => row.perChain[c]).filter(isSized).map((c) => c.baseSize).sort((a, b) => a - b);
+    if (sizes.length && measurable.length >= 2) {
+      const median = sizes[Math.floor(sizes.length / 2)];
+      for (const cell of measurable) {
+        const ratio = cell.baseSize / median;
+        if (ratio > 3 || ratio < 1 / 3) {
+          cell.sizeMismatch = true;
+          cell.sizeRatioVsMedian = round2(ratio);
+          row.sizeMismatch = true;
+        }
+      }
+    }
+
+    const compared = eligible.map((c) => row.perChain[c]).filter(Boolean);
+    const problem = sizeProblem(compared);
+    if (problem === "unknown") {
+      row.sizeUnknown = true;
+      for (const cell of compared) if (!hasKnownSize(cell)) cell.sizeUnknown = true;
+    }
+    if (problem) return { problem, reference: null };
+
+    const known = compared.filter(hasKnownSize).sort((a, b) => sizeOf(a) - sizeOf(b));
+    const median = known[Math.floor(known.length / 2)];
+    if (!median) return { problem, reference: null };
+    const reference = { kind: sizeKind(median), size: sizeOf(median) };
+    const oneProduct = compared.length > 1 && sameProduct(compared);
+    for (const cell of cells) {
+      // One barcode is one pack, whatever each feed says about its size.
+      if (oneProduct && cell.barcode === compared[0].barcode) continue;
+      if (!hasKnownSize(cell) || cell.sizeMismatch || !compatibleKinds(sizeKind(cell), reference.kind)) continue;
+      const adjusted = round2((cell.lineTotal * reference.size) / sizeOf(cell));
+      if (adjusted !== cell.lineTotal) cell.sizeAdjustedLineTotal = adjusted;
+    }
+    return { problem, reference };
+  });
+}
+
+const adjustedLine = (cell) => cell.sizeAdjustedLineTotal ?? cell.lineTotal;
+
+/** What `cell` would cost in the pack size of `target`, or null when the two cannot be compared. Reads only these two. */
+function lineAtSizeOf(cell, target) {
+  if (sameProduct([cell, target])) return cell.lineTotal;
+  if (!hasKnownSize(cell) || !hasKnownSize(target) || !compatibleKinds(sizeKind(cell), sizeKind(target))) return null;
+  const ratio = sizeOf(target) / sizeOf(cell);
+  if (isMeasurableKind(sizeKind(cell)) && (ratio > 3 || ratio < 1 / 3)) return null;
+  return round2(cell.lineTotal * ratio);
+}
+
+const listSome = (entries) =>
+  entries.length > NOTE_LIST_MAX
+    ? `${entries.slice(0, NOTE_LIST_MAX).join(", ")} and ${entries.length - NOTE_LIST_MAX} more`
+    : entries.join(", ");
+
+/** One line per item whose compared packs were size-adjusted, with both sizes and both prices. */
+function describeAdjustment(row, reference, eligible) {
+  const qty = row.quantity ?? 1;
+  const times = qty === 1 ? "" : `${qty} × `;
+  const offers = eligible.map((chain) => {
+    const cell = row.perChain[chain];
+    const size = cell.weighted ? `${qty} kg weighed` : `${times}${cell.packSize}`;
+    const per =
+      cell.sizeAdjustedLineTotal === undefined ? "" : ` (₪${cell.sizeAdjustedLineTotal} per ${times}${formatSize(reference.kind, reference.size)})`;
+    return `${chain} ${size} for ₪${cell.lineTotal}${per}`;
+  });
+  return `${row.query}: ${offers.join(", ")}`;
+}
+
+/**
+ * Of the compared chains that match at least as many items as `chain` and can be ordered from, the one
+ * with the lowest amount paid, when that is less than `chain` costs; otherwise null.
+ */
+export function cheaperToPay(chains, chain) {
+  return (
+    chains
+      .filter(
+        (c) =>
+          c.comparedLandedTotal != null && c.matched >= chain.matched && c.belowMinOrder !== true && c.landedTotal < chain.landedTotal,
+      )
+      .sort((a, b) => a.landedTotal - b.landedTotal)[0] ?? null
+  );
+}
+
+/**
+ * Rank chain entries and pick the cheapest. Only chains with near-top coverage are compared, on the
+ * items they all carry and on size-adjusted prices; a basket below a known minimum order ranks after
+ * the others. When they have too little in common there is no winner and the note says why.
+ * Sorts `chains` (coverage first, so `chains[0]` is not necessarily the winner), sets their
+ * commonItems*, sizeAdjusted* and comparedLandedTotal fields and annotates the cells of `itemRows`.
  */
 export function rankChains(chains, itemRows, itemCount) {
-  const activeChains = chains.filter((c) => c.matched > 0).map((c) => c.chain);
-  // Common items across all active chains, excluding cross-chain sizeMismatch outliers
-  const commonRows = activeChains.length
-    ? itemRows.filter((row) => activeChains.every((c) => row.perChain[c] !== null && !row.perChain[c].sizeMismatch))
-    : [];
-  const commonItemsCount = commonRows.length;
+  const maxMatched = Math.max(0, ...chains.map((c) => c.matched));
+  const fullCoverage = chains.filter((c) => itemCount > 0 && c.matched === itemCount);
+  const allFull = fullCoverage.length >= 2;
+  const eligible = allFull
+    ? fullCoverage
+    : chains.filter((c) => c.matched > 0 && c.matched >= Math.ceil(maxMatched * NEAR_TOP_COVERAGE));
+  const eligibleNames = eligible.map((c) => c.chain);
+  const sizes = annotateSizes(itemRows, eligibleNames);
+
+  const shared = [];
+  const sharedIdx = new Set();
+  const left = { missing: [], unknown: [], mismatch: [] };
+  itemRows.forEach((row, i) => {
+    const absent = eligibleNames.filter((c) => !row.perChain[c]);
+    const { problem } = sizes[i];
+    if (absent.length) {
+      left.missing.push(`${row.query} (missing at ${absent.join(", ")})`);
+    } else if (problem === "unknown") {
+      left.unknown.push(`${row.query} (${eligibleNames.filter((c) => row.perChain[c].sizeUnknown).join(", ")})`);
+    } else if (problem) {
+      left.mismatch.push(row.query);
+    } else if (eligible.length) {
+      shared.push(row);
+      sharedIdx.add(i);
+    }
+  });
+  const needed = Math.ceil(itemCount * MIN_SHARED);
+  const hasWinner = maxMatched > 0 && shared.length >= needed;
+
   for (const c of chains) {
-    c.commonItemsCount = c.matched > 0 ? commonItemsCount : 0;
+    const isEligible = eligible.includes(c);
+    const adjustment = itemRows.reduce((sum, row) => {
+      const cell = row.perChain[c.chain];
+      return sum + (cell ? adjustedLine(cell) - cell.lineTotal : 0);
+    }, 0);
+    c.sizeAdjustedTotal = round2(c.total + adjustment);
+    c.sizeAdjustedLandedTotal = round2(c.landedTotal + adjustment);
+    c.commonItemsCount = isEligible ? shared.length : 0;
     c.commonItemsTotal =
-      commonItemsCount > 0 && c.matched > 0 ? round2(commonRows.reduce((sum, row) => sum + row.perChain[c.chain].lineTotal, 0)) : null;
+      isEligible && shared.length ? round2(shared.reduce((sum, row) => sum + row.perChain[c.chain].lineTotal, 0)) : null;
     c.commonItemsLandedTotal =
       c.commonItemsTotal !== null ? round2(c.commonItemsTotal + estimateDeliveryFee(c.chain, c.commonItemsTotal)) : null;
-  }
-  chains.sort((a, b) => b.matched - a.matched || byLanded(a, b));
-
-  const cheapestCommonChain =
-    chains
-      .filter((c) => c.commonItemsLandedTotal !== null)
-      .sort((a, b) => belowMinLast(a, b) || a.commonItemsLandedTotal - b.commonItemsLandedTotal || a.commonItemsTotal - b.commonItemsTotal)[0]?.chain ?? null;
-
-  const bestCoverageChain = chains[0]?.chain ?? null;
-  const maxMatched = chains[0]?.matched ?? 0;
-  const fullCoverageChains = chains.filter((c) => itemCount > 0 && c.matched === itemCount);
-  const topCoverageChains = chains.filter((c) => maxMatched > 0 && c.matched === maxMatched);
-  let cheapestChain = bestCoverageChain;
-  let pickedBy = "landedTotal";
-  const notes = [];
-  if (fullCoverageChains.length >= 2) {
-    cheapestChain = [...fullCoverageChains].sort(byLanded)[0].chain;
-  } else if (topCoverageChains.length >= 2) {
-    cheapestChain = [...topCoverageChains].sort(byLanded)[0].chain;
-  } else if (cheapestCommonChain) {
-    cheapestChain = cheapestCommonChain;
-    pickedBy = "commonItemsLandedTotal";
-    if (cheapestCommonChain !== bestCoverageChain) {
-      notes.push(`No two chains share full basket coverage; ranked by lowest commonItemsLandedTotal across ${commonItemsCount} common items (bestCoverageChain: ${bestCoverageChain}).`);
+    c.comparedLandedTotal = null;
+    if (!isEligible || !hasWinner) continue;
+    if (itemRows.every((row, i) => !row.perChain[c.chain] || sharedIdx.has(i))) {
+      c.comparedLandedTotal = c.sizeAdjustedLandedTotal;
+    } else {
+      // Fee tiers depend on the money paid, never on the size-adjusted amount.
+      const fee =
+        c.deliveryFeeBasis === "cart" ? c.estimatedDeliveryFee : quoteDelivery(c.chain, c.commonItemsTotal ?? 0).estimatedDeliveryFee;
+      c.comparedLandedTotal = round2(shared.reduce((sum, row) => sum + adjustedLine(row.perChain[c.chain]), 0) + fee);
     }
   }
+  chains.sort(
+    (a, b) => b.matched - a.matched || belowMinLast(a, b) || a.sizeAdjustedLandedTotal - b.sizeAdjustedLandedTotal || a.total - b.total,
+  );
 
-  const winner = chains.find((c) => c.chain === cheapestChain);
-  if (winner) {
-    for (const c of chains) {
-      if (c !== winner && c.belowMinOrder === true && c.matched >= winner.matched && c[pickedBy] < winner[pickedBy]) {
+  const winner = hasWinner
+    ? [...eligible].sort((a, b) => belowMinLast(a, b) || a.comparedLandedTotal - b.comparedLandedTotal || a.total - b.total)[0]
+    : null;
+
+  const notes = [];
+  const excluded = allFull ? [] : chains.filter((c) => c.matched > 0 && !eligible.includes(c));
+  const addExcluded = () => {
+    if (!excluded.length) return;
+    const names = listSome(excluded.map((c) => `${c.chain} (${c.matched} of ${itemCount} items)`));
+    notes.push(`${names} ${excluded.length === 1 ? "was" : "were"} not compared.`);
+  };
+  const addSizeLeftOut = () => {
+    if (left.unknown.length) notes.push(`Left out, pack size unknown: ${listSome(left.unknown)}.`);
+    if (left.mismatch.length) notes.push(`Left out, sizes too different: ${listSome(left.mismatch)}.`);
+  };
+
+  if (!winner) {
+    if (itemCount > 0 && maxMatched === 0) {
+      notes.push("No cheapest chain: none of the items were found.");
+    } else if (itemCount > 0) {
+      const names = listSome(eligible.map((c) => `${c.chain} (${c.matched}/${itemCount})`));
+      notes.push(
+        `No cheapest chain: ${names} ${eligible.length === 1 ? "has" : "share"} only ${shared.length} of ${itemCount} items that can be compared; at least ${needed} are needed.`,
+      );
+      if (left.missing.length) notes.push(`Missing: ${listSome(left.missing)}.`);
+      addSizeLeftOut();
+      addExcluded();
+    }
+  } else {
+    addExcluded();
+    if (!allFull && eligible.length === 1 && chains.length > 1) {
+      notes.push(`No other chain came close in coverage, so ${winner.chain} was not compared with the others on price.`);
+    }
+    if (!allFull && left.missing.length) {
+      notes.push(`Compared on ${shared.length} shared items. Left out: ${listSome(left.missing)}.`);
+    }
+    addSizeLeftOut();
+    const adjusted = itemRows.flatMap((row, i) =>
+      sharedIdx.has(i) && eligibleNames.some((c) => row.perChain[c].sizeAdjustedLineTotal !== undefined)
+        ? [describeAdjustment(row, sizes[i].reference, eligibleNames)]
+        : [],
+    );
+    if (adjusted.length) {
+      const more = adjusted.length > NOTE_LIST_MAX ? ` and ${adjusted.length - NOTE_LIST_MAX} more` : "";
+      notes.push(`Ranked on size-adjusted totals; \`total\` is what you pay. ${adjusted.slice(0, NOTE_LIST_MAX).join("; ")}${more}.`);
+    }
+    for (const c of eligible) {
+      if (c !== winner && c.belowMinOrder === true && c.comparedLandedTotal < winner.comparedLandedTotal) {
         notes.push(`${c.chain} was cheaper, but its basket of ₪${c.total} is below its ₪${c.minOrder} minimum order.`);
       }
+    }
+    const cheaper = cheaperToPay(chains, winner);
+    if (cheaper) {
+      notes.push(
+        `${winner.chain} is cheapest on the items that could be compared, but ${cheaper.chain} costs ₪${round2(winner.landedTotal - cheaper.landedTotal)} less in total.`,
+      );
     }
     if (winner.belowMinOrder === true) {
       notes.push(`${winner.chain} cannot be ordered as is: its basket of ₪${winner.total} is below its ₪${winner.minOrder} minimum order.`);
@@ -1841,10 +2082,10 @@ export function rankChains(chains, itemRows, itemCount) {
 
   return {
     chains,
-    commonItemsCount,
-    bestCoverageChain,
-    cheapestCommonChain,
-    cheapestChain,
+    commonItemsCount: shared.length,
+    bestCoverageChain: chains[0]?.chain ?? null,
+    cheapestCommonChain: winner?.chain ?? null,
+    cheapestChain: winner?.chain ?? null,
     cheapestChainNote: notes.length ? notes.join(" ") : null,
   };
 }
@@ -2248,6 +2489,7 @@ export function compareBasket(
               unitPrice: xp.unitPrice,
               ...(effUnitPrice !== null ? { effectiveUnitPrice: effUnitPrice } : {}),
               unitMeasure: xp.unitMeasure,
+              packSize: packSize({ baseKind: x.baseKind, baseSize: x.baseSize, sizeAssumed: x.sizeAssumed, weighted: x.isWeighted }),
               lineTotal: xc.lineTotal,
               savingsVsChosen: Math.round((effectiveLineTotal - xc.lineTotal) * 100) / 100,
               betterUnitValue,
@@ -2269,6 +2511,7 @@ export function compareBasket(
           unitMeasure: pInfo.unitMeasure,
           baseKind: chosen.baseKind,
           baseSize: chosen.baseSize,
+          ...(chosen.sizeAssumed ? { sizeAssumed: true } : {}),
           weighted: Boolean(chosen.isWeighted),
           exactBarcodeMatch,
           ...(matchType ? { matchType } : {}),
@@ -2312,14 +2555,23 @@ export function compareBasket(
                       : liveUnitPriceRaw,
             }
           : normalizeUnit({ name: liveName, price: liveUnitPriceRaw, is_weighted: isPlainProduceQuery ? 1 : 0 });
+        // The cart line can be another pack than the anchor: then only its own name says its size.
+        let liveSize = refNorm;
+        if (anchor && liveBc !== anchor.barcode && !refNorm.isWeighted) {
+          const own = normalizeUnit({ name: liveName, price: liveUnitPriceRaw });
+          liveSize = hasKnownSize(own) ? own : { ...refNorm, sizeAssumed: true };
+        } else if (anchor?.sizeAssumed) {
+          liveSize = { ...refNorm, sizeAssumed: true };
+        }
         perChain[c] = {
           barcode: liveBc,
           name: liveName,
           price: liveUnitPriceRaw,
           unitPrice: refNorm.unitPrice,
           unitMeasure: refNorm.unitMeasure,
-          baseKind: refNorm.baseKind,
-          baseSize: refNorm.baseSize,
+          baseKind: liveSize.baseKind,
+          baseSize: liveSize.baseSize,
+          ...(liveSize.sizeAssumed ? { sizeAssumed: true } : {}),
           weighted: Boolean(refNorm.isWeighted ?? isPlainProduceQuery),
           exactBarcodeMatch: Boolean(isBarcodeReq && liveBc === rawQuery),
           regularTotal: liveRegularTotal,
@@ -2337,29 +2589,11 @@ export function compareBasket(
         totals[c].missing.push(req.name || req.query);
       }
     }
-    // Flag cross-chain size outliers (e.g. 150g packaged roast beef vs 1kg weighted deli = 6.67x)
-    const measurableCells = Object.values(perChain).filter(
-      (cell) => cell && (cell.baseKind === "weight" || cell.baseKind === "volume") && cell.baseSize > 0,
-    );
-    let rowHasSizeMismatch = false;
-    if (measurableCells.length >= 2) {
-      const sortedSizes = measurableCells.map((cell) => cell.baseSize).sort((a, b) => a - b);
-      const medianSize = sortedSizes[Math.floor(sortedSizes.length / 2)];
-      for (const cell of measurableCells) {
-        const ratio = cell.baseSize / medianSize;
-        if (ratio > 3 || ratio < 1 / 3) {
-          cell.sizeMismatch = true;
-          cell.sizeRatioVsMedian = round2(ratio);
-          rowHasSizeMismatch = true;
-        }
-      }
-    }
     const rowObj = {
       query: req.name || req.query,
       ...(isBarcodeReq ? { barcode: rawQuery } : {}),
       ...(resolvedFromPlu ? { resolvedFromPlu, resolvedQuery: effectiveQuery } : {}),
       ...(chainSpecificPlu ? { chainSpecificPlu: true } : {}),
-      ...(rowHasSizeMismatch ? { sizeMismatch: true } : {}),
       quantity: qty,
       perChain,
     };
@@ -2459,8 +2693,8 @@ export function compareBasket(
   // Split-basket analysis: only consider online delivery chains & size/category-compatible pairs
   let splitBasketTip = null;
   const deliveryRanked = rankedChains.filter((c) => c.onlineDelivery);
-  const bestSingle = deliveryRanked[0];
-  if (bestSingle && deliveryRanked.length >= 2 && items.length >= 3) {
+  const bestSingle = deliveryRanked.find((c) => c.chain === cheapestChain) ?? deliveryRanked[0];
+  if (cheapestChain && bestSingle && deliveryRanked.length >= 2 && items.length >= 3) {
     const topCandidates = deliveryRanked.slice(0, 5).filter((c) => c.matched >= Math.ceil(items.length * 0.7));
     for (let i = 0; i < topCandidates.length; i++) {
       for (let j = i + 1; j < topCandidates.length; j++) {
@@ -2468,6 +2702,8 @@ export function compareBasket(
         const c2 = topCandidates[j].chain;
         let sum1 = 0;
         let sum2 = 0;
+        // What the single store's matching lines would cost in the pack sizes the split buys, minus what they cost.
+        let packAdjustment = 0;
         let matched = 0;
         const pick1 = [];
         const pick2 = [];
@@ -2475,7 +2711,12 @@ export function compareBasket(
         for (const row of breakdown) {
           const p1 = row.perChain[c1];
           const p2 = row.perChain[c2];
+          const p1AtP2 = p1 && p2 ? lineAtSizeOf(p1, p2) : null;
           if (p1 && p2) {
+            if (p1AtP2 === null) {
+              incompatible = true;
+              break;
+            }
             if (p1.weighted !== p2.weighted) {
               incompatible = true;
               break;
@@ -2488,14 +2729,22 @@ export function compareBasket(
               }
             }
           }
-          if (p1 && (!p2 || p1.lineTotal <= p2.lineTotal)) {
+          let picked = null;
+          if (p1 && (!p2 || p1AtP2 <= p2.lineTotal)) {
+            picked = p1;
             sum1 += p1.lineTotal;
             pick1.push(row.query);
             matched++;
           } else if (p2) {
+            picked = p2;
             sum2 += p2.lineTotal;
             pick2.push(row.query);
             matched++;
+          }
+          const single = row.perChain[bestSingle.chain];
+          // Packs that cannot be compared may add to the split's cost, never to its saving.
+          if (single && picked) {
+            packAdjustment += (lineAtSizeOf(single, picked) ?? Math.min(single.lineTotal, picked.lineTotal)) - single.lineTotal;
           }
         }
         if (incompatible) continue;
@@ -2505,7 +2754,9 @@ export function compareBasket(
           if (quote1.belowMinOrder || quote2.belowMinOrder) continue;
           const splitLanded = round2(sum1 + sum2 + quote1.estimatedDeliveryFee + quote2.estimatedDeliveryFee);
           const netSavings = Math.round((bestSingle.landedTotal - splitLanded) * 100) / 100;
-          if (netSavings >= 25 && (!splitBasketTip || netSavings > splitBasketTip.netSavings)) {
+          // A saving that only comes from smaller packs is no saving.
+          const adjustedSavings = round2(netSavings + packAdjustment);
+          if (netSavings >= 25 && adjustedSavings >= 25 && (!splitBasketTip || netSavings > splitBasketTip.netSavings)) {
             splitBasketTip = {
               chains: [c1, c2],
               splitLandedTotal: splitLanded,
