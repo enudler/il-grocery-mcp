@@ -360,7 +360,7 @@ const PROTEIN_FAMILIES = {
  */
 const KIND_FAMILIES = [
   {
-    heads: ["שמן", "כתית"],
+    heads: ["שמן"],
     isOil: true,
     facets: [
       {
@@ -391,6 +391,9 @@ const KIND_FAMILIES = [
   {
     heads: ["חלב"],
     unless: "שוקולד",
+    // Oats are not oat milk: the name must say it is the product. A plant milk may be sold as "משקה".
+    product: "חלב",
+    drinkKinds: ["oat", "soy", "almond", "rice", "coconut"],
     facets: [
       {
         required: true,
@@ -428,6 +431,7 @@ const KIND_FAMILIES = [
   { heads: ["קפה"], facets: [{ required: true, kinds: { decaf: ["נטול", "ללא קפאין"] } }] },
   {
     heads: ["טונה"],
+    product: "טונה", // sardines in the same oil are not tuna
     facets: [
       { kinds: { water: ["במים", "מים"], oil: ["בשמן"] } },
       { kinds: { olive: ["זית"], canola: ["קנולה"], soy: ["סויה"], sunflower: ["חמניות"] } },
@@ -446,22 +450,36 @@ function statedKinds(family, facet, text) {
   return found.join();
 }
 
+/** "כתית" (virgin) alone asks for olive oil, but not where something is packed "בשמן" ("טונה בשמן זית כתית"). */
+const asksFor = (family, q) =>
+  (family.heads.some((h) => hasWord(q, h)) || (family.isOil && hasWord(q, "כתית") && !hasWord(q, "בשמן"))) &&
+  !(family.unless && hasWord(q, family.unless));
+
+const isDrink = (family, stated) => Boolean(stated) && stated.split(",").every((k) => family.drinkKinds?.includes(k));
+
+/** True for a plant milk ("חלב שיבולת שועל"), which may be sold as "משקה". */
+function asksForPlantDrink(query) {
+  const q = kindText(query);
+  return KIND_FAMILIES.some((f) => f.drinkKinds && asksFor(f, q) && isDrink(f, statedKinds(f, f.facets[0], q)));
+}
+
 /** A test of product names against the kinds `query` names, or null when it names no kind of product. */
 function kindCheck(query) {
   const q = kindText(query);
-  const families = KIND_FAMILIES.filter((f) => f.heads.some((h) => hasWord(q, h)) && !(f.unless && hasWord(q, f.unless)));
+  const families = KIND_FAMILIES.filter((f) => asksFor(f, q));
   if (!families.length) return null;
   const rules = families.map((family) => ({ family, wanted: family.facets.map((facet) => statedKinds(family, facet, q)) }));
   return (name) => {
     const n = kindText(name);
-    return rules.every(({ family, wanted }) =>
-      family.facets.every((facet, i) => {
+    return rules.every(({ family, wanted }) => {
+      if (family.product && !hasWord(n, family.product) && !(isDrink(family, wanted[0]) && hasWord(n, "משקה"))) return false;
+      return family.facets.every((facet, i) => {
         if (!wanted[i] && !facet.required) return true;
         if (statedKinds(family, facet, n) !== wanted[i]) return false;
         // An oil of a kind must be the oil itself, not tuna or olives in it ("טונה בשמן זית כתית").
         return !family.isOil || hasWord(n, "שמן") || (hasWord(n, "כתית") && !hasWord(n, "בשמן"));
-      }),
-    );
+      });
+    });
   };
 }
 
@@ -1355,8 +1373,12 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
   const scoreMap = new Map();
   const hasPackagedHint = PACKAGED_HINT_RE.test(normQuery);
 
+  const plantDrink = asksForPlantDrink(q);
+
   const buildVariants = (tok) => {
     const out = new Set([tok]);
+    // Second place, so that a "משקה" name scores like a "חלב" name.
+    if (plantDrink && tok === "חלב") out.add("משקה");
     for (const st of hebrewStems(tok)) out.add(st);
     const prevIdx = tokens.indexOf(tok) - 1;
     const prevIsNum = prevIdx >= 0 && /^\d+(?:\.\d+)?$/.test(tokens[prevIdx]);
@@ -1467,7 +1489,7 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
       scoreParts.push(`(CASE WHEN ${conds} THEN -200 ELSE 0 END)`);
       for (const w of activePetWords) scoreParams.push(`% ${escapeLike(w)} %`);
     }
-    const activeDerivWords = DERIVATIVE_WORDS.filter((w) => !normQuery.includes(w));
+    const activeDerivWords = DERIVATIVE_WORDS.filter((w) => !normQuery.includes(w) && !(plantDrink && w === "משקה"));
     if (activeDerivWords.length) {
       const conds = activeDerivWords.map(() => "(' ' || norm_name || ' ') LIKE ? ESCAPE '\\'").join(" OR ");
       scoreParts.push(`(CASE WHEN ${conds} THEN -70 ELSE 0 END)`);
@@ -1615,7 +1637,9 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
 
   // Hard guardrails for text queries (apply to BOTH exact and cheapest_alternative)
   const expandedForBlock = expandPhraseSynonyms(normQuery);
-  const activeHardBlock = !isBarcodeQuery ? HARD_BLOCK_WORDS.filter((w) => !expandedForBlock.includes(w)) : [];
+  const activeHardBlock = !isBarcodeQuery
+    ? HARD_BLOCK_WORDS.filter((w) => !expandedForBlock.includes(w) && !(plantDrink && w === "משקה"))
+    : [];
   const blockMaadan = !isBarcodeQuery && !/מילקי|דנונה|יופלה|מולר|קרלו|גמדים|מעדן/.test(expandedForBlock);
   const queryFatMatches = !isBarcodeQuery ? [...normQuery.matchAll(/\b(\d+(?:\.\d+)?)\s*%/g)].map((m) => m[1]) : [];
   const wantsKgOrWeighted = /\b(?:kg|קג|במשקל)\b/.test(normQuery);
@@ -1624,7 +1648,7 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
   const wantsEmekNotTal = normQuery.includes("עמק") && !normQuery.includes("טל");
   const wantsNonAlcoholic = !isBarcodeQuery && NON_ALCOHOLIC_RE.test(q);
   const wantsWipes = !isBarcodeQuery && WET_WIPE_RE.test(q);
-  const isPlainProduceSearch = !isBarcodeQuery && !hasPackagedHint && !PRODUCE_PROCESSED_RE.test(expandedForBlock);
+  const isPlainProduceSearch = !isBarcodeQuery && !hasPackagedHint && !plantDrink && !PRODUCE_PROCESSED_RE.test(expandedForBlock);
   const queryProtein = !isBarcodeQuery ? detectProteinFamily(q) : null;
   const queryEggSize = !isBarcodeQuery ? extractEggSize(q) : null;
   const queryIsActualEgg = !isBarcodeQuery && isActualEggCarton(q);
@@ -2311,7 +2335,8 @@ export function compareBasket(
 
     const fallbackText = req.name ? cleanQueryForTextSearch(req.name) : "";
     const normReq = normalizeText(effectiveQuery);
-    const isPlainProduceQuery = !isBarcodeReq && !chainSpecificPlu && !PACKAGED_HINT_RE.test(normReq);
+    const isPlainProduceQuery =
+      !isBarcodeReq && !chainSpecificPlu && !PACKAGED_HINT_RE.test(normReq) && !asksForPlantDrink(effectiveQuery);
     let candidates = chainSpecificPlu ? [] : searchProducts(db, effectiveQuery, { limit: 80, includeClubPromos, includeCoupons });
     const resolvedFallbackText =
       fallbackText || (isBarcodeReq && candidates[0]?.name ? cleanQueryForTextSearch(candidates[0].name) : "");
@@ -2377,7 +2402,10 @@ export function compareBasket(
     const anchorSize = hasRetailSpice && retailSpiceMedian > 0 ? retailSpiceMedian : anchor?.baseKind && anchor.baseKind !== "unit" && anchor.baseSize > 0 ? anchor.baseSize : reqQuerySize?.size ?? 0;
     const targetIsMultipack = Boolean(anchor?.isMultipack || reqQuerySize?.isMultipack);
     const expandedSourceForBlock = expandPhraseSynonyms(normalizeText(genericSource || effectiveQuery));
-    const swapHardBlock = HARD_BLOCK_WORDS.filter((w) => !expandedSourceForBlock.includes(w));
+    const sourceIsPlantDrink = asksForPlantDrink(genericSource || effectiveQuery);
+    const swapHardBlock = HARD_BLOCK_WORDS.filter(
+      (w) => !expandedSourceForBlock.includes(w) && !(sourceIsPlantDrink && w === "משקה"),
+    );
     const CORE_FILLER = new Set(["g", "ml", "l", "kg", "יח", "ביג", "קרטון", "שקית", "בשקית", "בקבוק", "מארז", "שומן", "בתוספת", "דל", "קלוריות", "מוגז", "משקה", "גלילים"]);
     const sourceCoreTokens = normalizeText(genericQuery || genericSource)
       .split(" ")
@@ -3064,8 +3092,9 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
   const norm = normalizeText(query);
   if (norm) {
     for (const tok of norm.split(" ").filter(Boolean).slice(0, 4)) {
-      where.push("(p.norm_name LIKE ? ESCAPE '\\' OR LOWER(pr.description) LIKE ? ESCAPE '\\')");
-      params.push(`%${escapeLike(tok)}%`, `%${escapeLike(tok)}%`);
+      const words = tok === "חלב" && asksForPlantDrink(query) ? [tok, "משקה"] : [tok];
+      where.push(`(${words.map(() => "p.norm_name LIKE ? ESCAPE '\\' OR LOWER(pr.description) LIKE ? ESCAPE '\\'").join(" OR ")})`);
+      for (const w of words) params.push(`%${escapeLike(w)}%`, `%${escapeLike(w)}%`);
     }
   }
 

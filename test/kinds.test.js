@@ -55,6 +55,10 @@ test("matchesKind reads whole words of the product name, never a brand", () => {
     ["קפה ללא קפאין", "קפה נטול"],
     ["קמח מלא", "קמח חיטה מלאה"],
     ["אורז בסמטי מלא", "אורז בסמטי מלא"],
+    ["טונה בשמן זית כתית", "טונה בשמן זית כתית"],
+    ["סרדינים בשמן זית כתית", "סרדינים בשמן זית כתית"],
+    ["חלב שיבולת שועל", "משקה שיבולת שועל"],
+    ["חלב סויה", "משקה סויה"],
   ];
   const no = [
     ["שמן זית", "שמן קנולה+נוגד חמצון750"],
@@ -69,6 +73,9 @@ test("matchesKind reads whole words of the product name, never a brand", () => {
     ["קפה", "קפה ללא קפאין"],
     ["שמן זית", ""],
     ["שמן זית", undefined],
+    ["טונה בשמן זית", "סרדינים בשמן זית"],
+    ["חלב שיבולת שועל", "שיבולת שועל דקה"],
+    ["חלב", "משקה"],
   ];
   for (const [q, name] of yes) assert.equal(matchesKind(q, name), true, `${q} / ${name}`);
   for (const [q, name] of no) assert.equal(matchesKind(q, name), false, `${q} / ${name}`);
@@ -205,6 +212,14 @@ const PAIRS = [
   ["קולה זירו 1.5 ליטר", "קולה 1.5 ליטר", "קולה זירו 1.5 ליטר", "already worked"],
   ["פילה סלמון", "פילה עוף", "פילה סלמון", "already worked"],
   ["פפריקה מתוקה", "פפריקה חריפה", "פפריקה מתוקה", "already worked"],
+  // Asked for at code review.
+  [OIL_QUERY, "טונה בשמן זית כתית 750 גרם", olive.name, "fails (search only)"],
+  ["טונה בשמן זית", "סרדינים בשמן זית", "טונה בשמן זית", "fails (search only)"],
+  ["טונה בשמן זית כתית 160 גרם", "סרדינים בשמן זית כתית 160 גרם", "טונה בשמן זית כתית 160 גרם", "fails (search only)"],
+  ["חלב שיבולת שועל", "שיבולת שועל דקה", "חלב שיבולת שועל", "fails (search only)"],
+  ["חלב שיבולת שועל 1 ליטר", "שיבולת שועל דקה 1 קג", "משקה שיבולת שועל 1 ליטר", "fails (search only)"],
+  ["חלב שיבולת שועל", "שיבולת שועל דקה", "משקה שיבולת שועל", "fails (search only)"],
+  ["חלב סויה", "פולי סויה", "משקה סויה", "already worked"],
 ];
 
 PAIRS.forEach(([query, wrong, right, before], i) => {
@@ -233,4 +248,62 @@ test("deals: a promotion text naming olive does not make canola an olive oil dea
   );
   assert.deepEqual(barcodes(findDeals(db, { query: "שמן זית" })), [olive.barcode]);
   assert.equal(findDeals(db).length, 2);
+});
+
+// Names that must never be lost by asking for them exactly.
+const ORDINARY = [
+  "טונה בשמן זית כתית 160 גרם", "סרדינים בשמן זית כתית", "ממרח עגבניות בשמן זית כתית", "גבינה מלוחה בשמן זית כתית",
+  "טונה בשמן זית", "טונה במים 4*160 גרם", "טונה בשמן קנולה", "סרדינים בשמן", "זיתים ירוקים מגולענים",
+  "שמן זית כתית מעולה 750 מל", "שמן כתית מעולה 750 מל", "שמן קנולה 1 ליטר", "שמן חמניות 1 ליטר", "שמן סויה 1 ליטר",
+  "אורז בסמטי 1 קג", "אורז יסמין 1 קג", "אורז עגול 1 קג", "אורז פרסי 1 קג", "אורז מלא 1 קג", "פריכיות אורז מלא",
+  "חלב 3% 1 ליטר", "חלב 1% 1 ליטר", "חלב עיזים 1 ליטר", "חלב שיבולת שועל 1 ליטר", "משקה שיבולת שועל 1 ליטר",
+  "משקה סויה 1 ליטר", "חלב שקדים 1 ליטר", "חלב קוקוס 400 מל", "שוקולד חלב 100 גרם", "ריבת חלב 450 גרם",
+  "שיבולת שועל דקה 500 גרם", "קמח לבן 1 קג", "קמח חיטה מלאה 1 קג", "קמח כוסמין 1 קג", "קמח תופח 1 קג",
+  "קפה נמס 200 גרם", "קפה נמס נטול קפאין 200 גרם", "קפה טורקי 100 גרם", "ביצים L 12", "קוטג 5% 250 גרם",
+  "גבינה צהובה 28% 200 גרם", "יוגורט טבעי 3%", "שמנת מתוקה 38%", "חמאה 200 גרם", "לחם אחיד פרוס", "פיתות 10 יחידות",
+  "ספגטי 500 גרם", "רסק עגבניות 260 גרם", "עגבניות מרוסקות 800 גרם", "חומוס 400 גרם", "טחינה גולמית 500 גרם",
+  "סוכר לבן 1 קג", "מלח שולחן 1 קג", "דבש טהור 500 גרם", "חומץ תפוחים 750 מל", "קולה זירו 1.5 ליטר",
+  "מיץ תפוזים 1 ליטר", "פילה סלמון", "חזה עוף טרי", "בשר בקר טחון", "רוסטביף", "פפריקה מתוקה", "שוקולד מריר 100 גרם",
+  "נייר טואלט 32 גלילים",
+];
+
+test("ordinary names of many kinds each find themselves in all modes", () => {
+  assert.ok(ORDINARY.length >= 60);
+  const items = ORDINARY.map((name, i) => ({ barcode: String(7290000020000 + i), name, price: 10 }));
+  for (const item of items) {
+    const db = dbWith({ shufersal: [item] });
+    assert.deepEqual(barcodes(searchProducts(db, item.name)), [item.barcode], item.name);
+    for (const mode of MODES) assert.equal(cell(db, { query: item.name }, mode)?.barcode, item.barcode, `${item.name} / ${mode}`);
+    assert.equal(findCheaperAlternatives(db, item.name).reference?.barcode, item.barcode, item.name);
+    assert.deepEqual(barcodes(filterByKind(item.name, [item])), [item.barcode], item.name);
+  }
+});
+
+test("virgin olive oil packs and plant drinks sold as משקה show in deals", () => {
+  const cases = [
+    ["טונה בשמן זית כתית", "טונה בשמן זית כתית 160 גרם"],
+    ["סרדינים בשמן זית כתית", "סרדינים בשמן זית כתית"],
+    ["חלב שיבולת שועל", "משקה שיבולת שועל 1 ליטר"],
+  ];
+  for (const [query, name] of cases) {
+    const db = initDb(":memory:");
+    const barcode = "7290000030001";
+    upsertChainPrices(
+      db,
+      { chain: "shufersal", storeId: "1", channel: "online", fileName: "t.xml", items: [{ barcode, name, price: 20 }] },
+      { status: "ok", promos: [{ barcode, promoId: "1", description: "במבצע", minQty: 1, discountedPrice: 12 }] },
+    );
+    assert.deepEqual(barcodes(findDeals(db, { query })), [barcode], query);
+  }
+});
+
+test("a plant drink is compared with the plant milk on the same shelf", () => {
+  const db = dbWith({
+    shufersal: [
+      { barcode: "7290000040001", name: "חלב שיבולת שועל 1 ליטר", price: 14 },
+      { barcode: "7290000040002", name: "משקה שיבולת שועל 1 ליטר", price: 9 },
+      { barcode: "7290000040003", name: "שיבולת שועל דקה 1 קג", price: 4 },
+    ],
+  });
+  assert.equal(cell(db, { query: "חלב שיבולת שועל 1 ליטר" }, "cheapest_alternative").barcode, "7290000040002");
 });
