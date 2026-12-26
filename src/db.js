@@ -46,6 +46,23 @@ export function isPromoExpired(endDate, now = new Date()) {
   return normalized < getIsraelDateTimeIso(now);
 }
 
+/** Started, not ended, and allowed on this weekday and hour (Israel time). */
+export function isPromoActive(promo, now = new Date()) {
+  if (isPromoExpired(promo.endDate, now)) return false;
+  const israelNow = getIsraelDateTimeIso(now);
+  if (promo.startAt && promo.startAt > israelNow) return false;
+  if (!promo.days) return true;
+  const weekday = new Date(`${israelNow.slice(0, 10)}T00:00:00Z`).getUTCDay();
+  const allowed = (day) => promo.days.includes(String(day));
+  if (!promo.dayHours) return allowed(weekday);
+  const [from, to] = promo.dayHours.split("-");
+  const end = to.endsWith(":00") ? `${to.slice(0, 5)}:59` : to;
+  const time = israelNow.slice(11);
+  if (from <= end) return allowed(weekday) && time >= from && time <= end;
+  // The window crosses midnight: after it, the weekday that counts is the one the window opened on.
+  return (time >= from && allowed(weekday)) || (time <= end && allowed((weekday + 6) % 7));
+}
+
 const RESTRICTED_PROMO_RE =
   /עובדים|לעובדי|הנחת\s+עובד|פיצוי|קופון\s+מנוהל|מצטרפים|הטבת\s+ביטוח|ביטוח\s+רמי|מתנה\s*לבחירה/;
 
@@ -628,6 +645,11 @@ export function initDb(filePath) {
   addColumnIfMissing(db, "promos", "club_only", "INTEGER NOT NULL DEFAULT 0");
   addColumnIfMissing(db, "promos", "is_coupon", "INTEGER NOT NULL DEFAULT 0");
   addColumnIfMissing(db, "promos", "min_purchase_amt", "REAL NOT NULL DEFAULT 0");
+  addColumnIfMissing(db, "promos", "start_at", "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(db, "promos", "days", "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(db, "promos", "day_hours", "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(db, "promos", "max_qty", "REAL NOT NULL DEFAULT 0");
+  addColumnIfMissing(db, "promos", "redemption_limit", "REAL NOT NULL DEFAULT 0");
   addColumnIfMissing(db, "sync_meta", "promo_count", "INTEGER NOT NULL DEFAULT 0");
   addColumnIfMissing(db, "sync_meta", "sub_chain_id", "TEXT NOT NULL DEFAULT ''");
   addColumnIfMissing(db, "sync_meta", "store_name", "TEXT NOT NULL DEFAULT ''");
@@ -635,6 +657,9 @@ export function initDb(filePath) {
   addColumnIfMissing(db, "sync_meta", "price_source", "TEXT NOT NULL DEFAULT 'in_store_fallback'");
   // 1 only while prices and promos come from the same successful sync (see history.js).
   addColumnIfMissing(db, "sync_meta", "history_ready", "INTEGER NOT NULL DEFAULT 0");
+  addColumnIfMissing(db, "sync_meta", "promo_status", "TEXT NOT NULL DEFAULT ''"); // '' unknown, 'ok', 'failed'
+  addColumnIfMissing(db, "sync_meta", "promo_synced_at", "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(db, "sync_meta", "promo_store_id", "TEXT NOT NULL DEFAULT ''");
   db.exec("CREATE INDEX IF NOT EXISTS idx_prices_norm_name ON prices(norm_name)");
 
   // Backfill norm_name on existing rows once or after normalization schema upgrade
@@ -666,6 +691,7 @@ export function initDb(filePath) {
 export function upsertChainPrices(
   db,
   { chain, storeId, subChainId = "", storeName = "", channel, priceSource, fileName, items },
+  promoResult,
 ) {
   const validItems = (items ?? []).filter((it) => it && it.barcode && it.name && it.price > 0 && !isDummyPromoSku(it));
   if (!validItems.length) {
@@ -702,9 +728,14 @@ export function upsertChainPrices(
       );
       count++;
     }
+    // Promotions from an earlier sync are never left on new prices.
+    db.prepare("DELETE FROM promos WHERE chain = ?").run(chain);
+    const promoStatus = promoResult?.status ?? "";
+    const promoCount = promoStatus === "ok" ? insertPromos(db, chain, promoResult.promos) : 0;
     db.prepare(`
-      INSERT INTO sync_meta (chain, store_id, sub_chain_id, store_name, channel, price_source, file_name, item_count, promo_count, synced_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+      INSERT INTO sync_meta (chain, store_id, sub_chain_id, store_name, channel, price_source, file_name, item_count, promo_count, synced_at,
+        promo_status, promo_synced_at, promo_store_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(chain) DO UPDATE SET
         store_id = excluded.store_id,
         sub_chain_id = excluded.sub_chain_id,
@@ -713,46 +744,62 @@ export function upsertChainPrices(
         price_source = excluded.price_source,
         file_name = excluded.file_name,
         item_count = excluded.item_count,
+        promo_count = excluded.promo_count,
         synced_at = excluded.synced_at,
+        promo_status = excluded.promo_status,
+        promo_synced_at = CASE WHEN excluded.promo_synced_at = '' THEN sync_meta.promo_synced_at ELSE excluded.promo_synced_at END,
+        promo_store_id = excluded.promo_store_id,
         history_ready = 0
-    `).run(chain, storeId, subChainId, storeName, effChannel, effPriceSource, fileName, count, now);
+    `).run(chain, storeId, subChainId, storeName, effChannel, effPriceSource, fileName, count, promoCount, now,
+      promoStatus, promoStatus === "ok" ? now : "", promoStatus === "ok" ? promoResult.storeId || "" : "");
     db.exec("COMMIT");
-    return { chain, storeId, subChainId, storeName, channel: effChannel, priceSource: effPriceSource, fileName, itemCount: count, syncedAt: now };
+    return { chain, storeId, subChainId, storeName, channel: effChannel, priceSource: effPriceSource, fileName, itemCount: count, promoCount, syncedAt: now };
   } catch (e) {
     db.exec("ROLLBACK");
     throw e;
   }
 }
 
+/** Insert rows inside the caller's transaction. */
+function insertPromos(db, chain, promos) {
+  const stmt = db.prepare(`
+    INSERT OR REPLACE INTO promos
+      (chain, barcode, promo_id, description, min_qty, discounted_price, discounted_price_per_mida, discount_rate, reward_type, club_only, is_coupon, min_purchase_amt, end_date, start_at, days, day_hours, max_qty, redemption_limit)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  let count = 0;
+  for (const p of promos) {
+    if (!p.barcode || !p.promoId || !p.description) continue;
+    stmt.run(
+      chain,
+      p.barcode,
+      p.promoId,
+      p.description,
+      Number(p.minQty) > 0 ? Number(p.minQty) : 1,
+      Number(p.discountedPrice) || 0,
+      Number(p.discountedPricePerMida) || 0,
+      Number(p.discountRate) || 0,
+      Number(p.rewardType) || 0,
+      p.clubOnly ? 1 : 0,
+      p.isCoupon ? 1 : 0,
+      Number(p.minPurchaseAmt) || 0,
+      p.endDate || "",
+      p.startAt || "",
+      p.days || "",
+      p.dayHours || "",
+      Number(p.maxQty) > 0 ? Number(p.maxQty) : 0,
+      Number(p.redemptionLimit) > 0 ? Number(p.redemptionLimit) : 0,
+    );
+    count++;
+  }
+  return count;
+}
+
 export function upsertChainPromos(db, { chain, promos }) {
   db.exec("BEGIN");
   try {
     db.prepare("DELETE FROM promos WHERE chain = ?").run(chain);
-    const stmt = db.prepare(`
-      INSERT OR REPLACE INTO promos
-        (chain, barcode, promo_id, description, min_qty, discounted_price, discounted_price_per_mida, discount_rate, reward_type, club_only, is_coupon, min_purchase_amt, end_date)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    let count = 0;
-    for (const p of promos) {
-      if (!p.barcode || !p.promoId || !p.description) continue;
-      stmt.run(
-        chain,
-        p.barcode,
-        p.promoId,
-        p.description,
-        Number(p.minQty) > 0 ? Number(p.minQty) : 1,
-        Number(p.discountedPrice) || 0,
-        Number(p.discountedPricePerMida) || 0,
-        Number(p.discountRate) || 0,
-        Number(p.rewardType) || 0,
-        p.clubOnly ? 1 : 0,
-        p.isCoupon ? 1 : 0,
-        Number(p.minPurchaseAmt) || 0,
-        p.endDate || "",
-      );
-      count++;
-    }
+    const count = insertPromos(db, chain, promos);
     db.prepare("UPDATE sync_meta SET promo_count = ? WHERE chain = ?").run(count, chain);
     db.exec("COMMIT");
     return count;
@@ -765,15 +812,21 @@ export function upsertChainPromos(db, { chain, promos }) {
 export function getSyncStatus(db) {
   return db
     .prepare(
-      "SELECT chain, store_id AS storeId, sub_chain_id AS subChainId, store_name AS storeName, channel, price_source AS priceSource, file_name AS fileName, item_count AS itemCount, promo_count AS promoCount, synced_at AS syncedAt FROM sync_meta ORDER BY chain",
+      "SELECT chain, store_id AS storeId, sub_chain_id AS subChainId, store_name AS storeName, channel, price_source AS priceSource, file_name AS fileName, item_count AS itemCount, promo_count AS promoCount, synced_at AS syncedAt, promo_status AS promoStatus, promo_synced_at AS promoSyncedAt, promo_store_id AS promoStoreId FROM sync_meta ORDER BY chain",
     )
     .all();
 }
 
+/** Label a promotion that came from another branch's file than the prices. */
+const otherBranch = (r) =>
+  r.promo_store_id && r.promo_store_id !== r.store_id ? { otherBranchStoreId: r.promo_store_id } : {};
+
 export function getPromosForBarcodes(db, barcodes) {
   if (!barcodes.length) return new Map();
   const ph = barcodes.map(() => "?").join(",");
-  const rows = db.prepare(`SELECT * FROM promos WHERE barcode IN (${ph})`).all(...barcodes);
+  const rows = db
+    .prepare(`SELECT pr.*, m.store_id, m.promo_store_id FROM promos pr LEFT JOIN sync_meta m ON m.chain = pr.chain WHERE pr.barcode IN (${ph})`)
+    .all(...barcodes);
   const map = new Map();
   for (const r of rows) {
     const key = `${r.chain}:${r.barcode}`;
@@ -790,6 +843,12 @@ export function getPromosForBarcodes(db, barcodes) {
       isCoupon: Boolean(r.is_coupon),
       minPurchaseAmt: r.min_purchase_amt,
       endDate: r.end_date,
+      startAt: r.start_at,
+      days: r.days,
+      dayHours: r.day_hours,
+      maxQty: r.max_qty,
+      redemptionLimit: r.redemption_limit,
+      ...otherBranch(r),
     });
   }
   return map;
@@ -1075,7 +1134,7 @@ export function computeBestLineTotal(
   };
 
   for (const p of promos) {
-    if (isPromoExpired(p.endDate, now)) continue;
+    if (!isPromoActive(p, now)) continue;
     if (isRestrictedPromo(p)) continue;
     if (p.clubOnly && !includeClub) continue;
     if (p.isCoupon && !includeCoupons) continue;
@@ -1101,6 +1160,7 @@ export function computeBestLineTotal(
               description: desc,
               isCoupon: Boolean(p.isCoupon),
               clubOnly: Boolean(p.clubOnly),
+              ...(p.otherBranchStoreId ? { otherBranchStoreId: p.otherBranchStoreId } : {}),
             };
           }
         }
@@ -1108,10 +1168,17 @@ export function computeBestLineTotal(
       continue;
     }
 
-    const candidate = evalPromoAtQty(effPromo, qty, regularTotal);
+    // MaxQty counts units; RedemptionLimit counts redemptions (a weighted item's nominal MinQty counts as 1 unit).
+    const caps = [];
+    if (effPromo.maxQty > 0) caps.push(Math.max(effPromo.maxQty, minQty));
+    if (effPromo.redemptionLimit > 0) caps.push(effPromo.redemptionLimit * (minQty >= 1 ? minQty : 1));
+    const promoQty = caps.length ? Math.min(qty, ...caps) : qty;
+    const saleCost = evalPromoAtQty(effPromo, promoQty, Math.round(unitPrice * promoQty * 100) / 100);
+    let candidate = saleCost;
+    if (candidate !== null && promoQty < qty) candidate = Math.round((candidate + unitPrice * (qty - promoQty)) * 100) / 100;
     if (candidate !== null && candidate > 0 && candidate < bestTotal) {
       bestTotal = candidate;
-      const effDiscPrice = minQty <= 1 ? Math.round((candidate / qty) * 100) / 100 : p.discountedPrice;
+      const effDiscPrice = minQty <= 1 ? Math.round((saleCost / promoQty) * 100) / 100 : p.discountedPrice;
       appliedPromo = {
         description: desc,
         minQty,
@@ -1120,6 +1187,8 @@ export function computeBestLineTotal(
         isCoupon: Boolean(p.isCoupon),
         ...(p.minPurchaseAmt > 0 ? { minPurchaseAmt: p.minPurchaseAmt } : {}),
         savings: Math.round((regularTotal - candidate) * 100) / 100,
+        ...(promoQty < qty ? { limitQty: promoQty } : {}),
+        ...(p.otherBranchStoreId ? { otherBranchStoreId: p.otherBranchStoreId } : {}),
       };
     }
   }
@@ -1610,7 +1679,7 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
       const canonicalUp = computeCanonicalUnitPrice(r.price, consensus, rowIsWeighted, normUnit.unitPrice);
       const allPromos = (promoMap.get(`${r.chain}:${r.barcode}`) ?? [])
         .map((p) => normalizePromo(p, { price: r.price, consensus, rowIsWeighted }))
-        .filter((p) => !isPromoExpired(p.endDate, now) && !isRestrictedPromo(p));
+        .filter((p) => isPromoActive(p, now) && !isRestrictedPromo(p));
       // Suppress no-op threshold-gift promos (e.g. Shufersal 4334943 where discountRate=0 and discountedPrice >= price)
       const visiblePromos = allPromos.filter((p) => {
         if (!includeClubPromos && p.clubOnly) return false;
@@ -2597,6 +2666,10 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
     where.push("pr.chain = ?");
     params.push(chain);
   }
+  const now = new Date();
+  // Keep future sales from filling the LIMIT below.
+  where.push("(pr.start_at = '' OR pr.start_at <= ?)");
+  params.push(getIsraelDateTimeIso(now));
   if (couponsOnly) where.push("pr.is_coupon = 1");
   if (!includeClubPromos) where.push("pr.club_only = 0");
   const norm = normalizeText(query);
@@ -2610,15 +2683,16 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
   const sql = `
     SELECT pr.chain, pr.barcode, pr.description, pr.min_qty, pr.discounted_price, pr.discounted_price_per_mida,
            pr.discount_rate, pr.reward_type, pr.club_only, pr.is_coupon, pr.min_purchase_amt, pr.end_date,
-           p.name, p.price, p.unit_price, p.unit_measure
+           pr.start_at, pr.days, pr.day_hours, pr.max_qty, pr.redemption_limit,
+           p.name, p.price, p.unit_price, p.unit_measure, m.store_id, m.promo_store_id
     FROM promos pr
     JOIN prices p ON p.chain = pr.chain AND p.barcode = pr.barcode
+    LEFT JOIN sync_meta m ON m.chain = pr.chain
     ${where.length ? "WHERE " + where.join(" AND ") : ""}
     ORDER BY pr.is_coupon DESC, pr.discount_rate DESC, (CASE WHEN pr.min_qty <= 1 AND pr.discounted_price > 0 THEN (p.price - pr.discounted_price) / p.price ELSE 0 END) DESC
     LIMIT 2000
   `;
   const rows = db.prepare(sql).all(...params);
-  const now = new Date();
   const scored = [];
   for (const r of rows) {
     const qty = r.min_qty > 0 ? r.min_qty : 1;
@@ -2633,8 +2707,13 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
       isCoupon: Boolean(r.is_coupon),
       minPurchaseAmt: 0,
       endDate: r.end_date,
+      startAt: r.start_at,
+      days: r.days,
+      dayHours: r.day_hours,
+      maxQty: r.max_qty,
+      redemptionLimit: r.redemption_limit,
     };
-    if (isPromoExpired(r.end_date, now) || isRestrictedPromo(promoObj)) continue;
+    if (!isPromoActive(promoObj, now) || isRestrictedPromo(promoObj)) continue;
     const calc = computeBestLineTotal(
       r.price,
       qty,
@@ -2658,6 +2737,7 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
       clubOnly: Boolean(r.club_only),
       minPurchaseAmt: r.min_purchase_amt || 0,
       endDate: r.end_date,
+      ...otherBranch(r),
     });
   }
   scored.sort((a, b) => b.discountPercent - a.discountPercent || b.savings - a.savings);

@@ -1,0 +1,28 @@
+<Root>
+  <ChainID>7290873255550</ChainID>
+  <SubChainID>001</SubChainID>
+  <StoreID>515</StoreID>
+  <Promotions>
+    <Promotion>
+      <PromotionID>900001</PromotionID>
+      <PromotionDescription>2 ב 20 מוגבל ל-2</PromotionDescription>
+      <PromotionStartDateTime>2026-12-20T00:00:00.000</PromotionStartDateTime>
+      <PromotionEndDateTime>2027-01-05T23:59:00.000</PromotionEndDateTime>
+      <PromotionDays/>
+      <RedemptionLimit>2</RedemptionLimit>
+      <ClubID>0</ClubID>
+      <Groups>
+        <Group>
+          <PromotionItems>
+            <PromotionItem>
+              <ItemCode>7290000000001</ItemCode>
+              <MinQty>2</MinQty>
+              <MaxQty>4</MaxQty>
+              <DiscountedPrice>20.00</DiscountedPrice>
+            </PromotionItem>
+          </PromotionItems>
+        </Group>
+      </Groups>
+    </Promotion>
+  </Promotions>
+</Root>

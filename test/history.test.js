@@ -56,6 +56,10 @@ test("an existing database upgrades by itself and keeps its data", (t) => {
     }
   }
   assert.equal(after.sync_meta[0].history_ready, 0);
+  const added = ({ start_at, days, day_hours, max_qty, redemption_limit }) => [start_at, days, day_hours, max_qty, redemption_limit];
+  assert.deepEqual(added(after.promos[0]), ["", "", "", 0, 0]);
+  const { promo_status, promo_synced_at, promo_store_id } = after.sync_meta[0];
+  assert.deepEqual([promo_status, promo_synced_at, promo_store_id], ["", "", ""]);
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM price_history").get().n, 0);
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM staple_tracked").get().n, 0);
   db.close();
@@ -188,7 +192,7 @@ test("rows older than 180 days are removed, also when no chain synced", async ()
 
 /**
  * Stub the Shufersal and Wolt Market feeds. Each mode is "ok", "fail", "timeout", "empty",
- * or for promos "otherStore" (a file from another branch).
+ * or for promos "empty" (a valid file) or "otherStore" (a file from another branch).
  */
 function stubFeeds(t, modes) {
   const realFetch = globalThis.fetch;
@@ -241,7 +245,6 @@ test("a failed or partial sync writes no row, and the other chain is still recor
     { price: "empty" },
     { promo: "fail" },
     { promo: "timeout" },
-    { promo: "empty" },
   ];
   for (const mode of bad) {
     const db = stapleDb();
@@ -251,6 +254,11 @@ test("a failed or partial sync writes no row, and the other chain is still recor
     await syncAll({ chains: CHAINS, db });
     assert.deepEqual(recorded(db), ["wolt_market:6:5"], JSON.stringify(mode));
   }
+  // A valid empty promotions file means the regular price is the truth.
+  const emptyDb = stapleDb();
+  modes.shufersal = { promo: "empty" };
+  await syncAll({ chains: CHAINS, db: emptyDb });
+  assert.deepEqual(recorded(emptyDb), ["shufersal:6:null", "wolt_market:6:5"]);
   const db = stapleDb();
   modes.shufersal = {};
   modes.wolt_market = { promo: "otherStore" };
