@@ -334,6 +334,17 @@ test('"ב N" without a currency is a price only in the form of an offer', () => 
   assert.equal(line(15.9, 1, { description: "אבקה ב 12.90 מגוון", discountedPrice: 12.9, rewardType: 3 }).lineTotal, 12.9);
 });
 
+test('words after "ב N" do not turn a rewardType 3 price into an amount off', () => {
+  for (const [description, regular] of [
+    ["שמפו ב 10 מגוון", 25],
+    ["שמפו ב 10 מגוון", 15.9],
+    ["שמפו ב 10 מוגבל ל-2", 15.9],
+    ["שמפו ב 10 לחברי מועדון", 15.9],
+  ]) {
+    assert.equal(line(regular, 1, { description, discountedPrice: 10, rewardType: 3 }).lineTotal, 10, `${description} at ${regular}`);
+  }
+});
+
 test('"3 ב 1" is not a price', () => {
   const r = line(15.9, 1, { description: "אבקת כביסה 3 ב 1", discountedPrice: 14.9 });
   assert.equal(r.lineTotal, 14.9);

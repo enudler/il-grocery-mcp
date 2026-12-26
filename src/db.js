@@ -1619,7 +1619,10 @@ export function computeBestLineTotal(
     const isOnePlusOne = minQty === 2 && /1\s*\+\s*1|אחד\s*\+\s*אחד/.test(desc);
     const isSecondItem = minQty === 2 && /(?:ה?שני|ה-?2)\s*(?:ב|מתנה|חינם)/.test(desc);
     const payFor = parsePayFor(desc);
-    const isAmountOff = (p.rewardType === 3 || /ש"ח\s*הנחה/.test(desc)) && statedTargetPrice(desc) === null;
+    // Any "ב N" but a bare 1 keeps a rewardType 3 row from being an amount off, even where it is not read as a price.
+    const hasPriceWords = [...desc.matchAll(TARGET_PRICE_RE)].some((x) => x[2] || Number(x[1]) !== 1);
+    const isAmountOff =
+      (/ש"ח\s*הנחה/.test(desc) && statedTargetPrice(desc) === null) || (p.rewardType === 3 && !hasPriceWords);
 
     if (payFor) {
       // The feed's price fields are ignored: they can be placeholders.

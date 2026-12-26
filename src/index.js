@@ -466,7 +466,8 @@ export function annotationsForTool(name) {
 }
 
 const PRICE_NOTE_RULE = " A price marked by `promoNote` or `priceNote` is not to be quoted as the price.";
-const DEAL_CONDITION_RULE = " A deal marked `isCoupon` or `requiresVoucher` applies only with that coupon or voucher: say so when quoting it.";
+const DEAL_CONDITION_RULE = " A deal marked `isCoupon` or `requiresVoucher` applies only with that coupon or voucher: say so when quoting it." +
+  " On a `requiresVoucher` deal, `promoTotal` is one unit's price less the voucher amount, not the total for `minQty` units.";
 const CHEAPEST_RULES =
   " `cheapestChain` can be null: then do not name a cheapest store, give the reason in `cheapestChainNote`. Show pack sizes; `total` is the amount paid.";
 
