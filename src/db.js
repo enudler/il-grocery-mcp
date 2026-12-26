@@ -353,6 +353,128 @@ const PROTEIN_FAMILIES = {
   beef: /(?:^|\s)(?:בקר|עגל|כבש|טלה|אנטריקוט|סינטה|רוסטביף|שייטל|צלי)(?=\s|$)/,
 };
 
+/**
+ * Words that name the KIND of a product. A query that names a kind only matches names of the same kind.
+ * A facet passes when the query and the name state the same kinds. When the query states none, anything
+ * passes, unless the facet is `required`: then the name must state none either (plain milk is cow milk).
+ */
+const KIND_FAMILIES = [
+  {
+    heads: ["שמן", "כתית"],
+    isOil: true,
+    facets: [
+      {
+        kinds: {
+          olive: ["זית", "זיתים"],
+          canola: ["קנולה", "לפתית"],
+          sunflower: ["חמניות", "חמנית"],
+          soy: ["סויה"],
+          corn: ["תירס"],
+          grapeseed: ["ענבים"],
+          sesame: ["שומשום", "שומשמין"],
+          coconut: ["קוקוס"],
+          avocado: ["אבוקדו"],
+          flax: ["פשתן"],
+          safflower: ["חריע"],
+          vegetable: ["צמחי"],
+        },
+      },
+    ],
+  },
+  {
+    heads: ["אורז"],
+    facets: [
+      { kinds: { basmati: ["בסמטי"], jasmine: ["יסמין"], round: ["עגול", "סושי", "לסושי"], persian: ["פרסי"] } },
+      { required: true, kinds: { whole: ["מלא"] } },
+    ],
+  },
+  {
+    heads: ["חלב"],
+    unless: "שוקולד",
+    facets: [
+      {
+        required: true,
+        kinds: {
+          oat: ["שיבולת"],
+          soy: ["סויה"],
+          almond: ["שקדים", "שקד"],
+          rice: ["אורז"],
+          coconut: ["קוקוס"],
+          goat: ["עיזים", "עזים"],
+          sheep: ["כבשים"],
+        },
+      },
+    ],
+  },
+  {
+    heads: ["קמח"],
+    facets: [
+      {
+        required: true,
+        kinds: {
+          whole: ["מלא", "מלאה"],
+          spelt: ["כוסמין"],
+          rye: ["שיפון"],
+          almond: ["שקדים"],
+          corn: ["תירס"],
+          rice: ["אורז"],
+          chickpea: ["חומוס"],
+          coconut: ["קוקוס"],
+          selfRising: ["תופח"],
+        },
+      },
+    ],
+  },
+  { heads: ["קפה"], facets: [{ required: true, kinds: { decaf: ["נטול", "ללא קפאין"] } }] },
+  {
+    heads: ["טונה"],
+    facets: [
+      { kinds: { water: ["במים", "מים"], oil: ["בשמן"] } },
+      { kinds: { olive: ["זית"], canola: ["קנולה"], soy: ["סויה"], sunflower: ["חמניות"] } },
+    ],
+  },
+];
+
+/** Whole words only and no brand names, so "עץ הזית" never reads as "זית". */
+const kindText = (text) => ` ${stripBrands(text).split(/[\s+&%]+/).filter(Boolean).join(" ")} `;
+const hasWord = (text, word) => text.includes(` ${word} `);
+
+function statedKinds(family, facet, text) {
+  const found = Object.keys(facet.kinds).filter((k) => facet.kinds[k].some((alias) => hasWord(text, alias)));
+  // "כתית" (virgin) on its own means olive oil.
+  if (family.isOil && !found.length && hasWord(text, "כתית")) found.push("olive");
+  return found.join();
+}
+
+/** A test of product names against the kinds `query` names, or null when it names no kind of product. */
+function kindCheck(query) {
+  const q = kindText(query);
+  const families = KIND_FAMILIES.filter((f) => f.heads.some((h) => hasWord(q, h)) && !(f.unless && hasWord(q, f.unless)));
+  if (!families.length) return null;
+  const rules = families.map((family) => ({ family, wanted: family.facets.map((facet) => statedKinds(family, facet, q)) }));
+  return (name) => {
+    const n = kindText(name);
+    return rules.every(({ family, wanted }) =>
+      family.facets.every((facet, i) => {
+        if (!wanted[i] && !facet.required) return true;
+        if (statedKinds(family, facet, n) !== wanted[i]) return false;
+        // An oil of a kind must be the oil itself, not tuna or olives in it ("טונה בשמן זית כתית").
+        return !family.isOil || hasWord(n, "שמן") || (hasWord(n, "כתית") && !hasWord(n, "בשמן"));
+      }),
+    );
+  };
+}
+
+export function matchesKind(query, name) {
+  const check = kindCheck(query);
+  return !check || check(name);
+}
+
+export function filterByKind(query, items = []) {
+  const check = kindCheck(query);
+  return check ? items.filter((it) => check(it.name)) : items;
+}
+
 export function detectProteinFamily(text) {
   const n = normalizeText(text);
   for (const [fam, re] of Object.entries(PROTEIN_FAMILIES)) {
