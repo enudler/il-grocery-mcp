@@ -464,6 +464,7 @@ export function annotationsForTool(name) {
 }
 
 const PRICE_NOTE_RULE = " A price marked by `promoNote` or `priceNote` is not to be quoted as the price.";
+const DEAL_CONDITION_RULE = " A deal marked `isCoupon` or `requiresVoucher` applies only with that coupon or voucher: say so when quoting it.";
 const CHEAPEST_RULES =
   " `cheapestChain` can be null: then do not name a cheapest store, give the reason in `cheapestChainNote`. Show pack sizes; `total` is the amount paid.";
 
@@ -875,7 +876,7 @@ export function createServer() {
 
   server.tool(
     "grocery_find_deals",
-    `Find the biggest active promotions and coupons across all ${ALL_CHAINS.length} Israeli supermarkets, filterable by keyword, chain, or couponsOnly.`,
+    `Find the biggest active promotions and coupons across all ${ALL_CHAINS.length} Israeli supermarkets, filterable by keyword, chain, or couponsOnly.` + PRICE_NOTE_RULE + DEAL_CONDITION_RULE,
     {
       query: z.string().default("").describe("Optional category/product keyword (e.g. 'שמן זית', 'חלב', 'קפה')"),
       chain: ChainEnum.optional().describe("Optional chain filter"),

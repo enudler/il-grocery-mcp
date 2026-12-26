@@ -1,4 +1,7 @@
 import test from "node:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import assert from "node:assert/strict";
 import { parsePromoXml } from "../src/feeds.js";
 import {
@@ -15,7 +18,7 @@ import {
   upsertChainPrices,
   upsertChainPromos,
 } from "../src/db.js";
-import { recordStapleHistory } from "../src/history.js";
+import { getPriceHistoryVerdict, recordStapleHistory } from "../src/history.js";
 
 test("pack sizes: a space is not times, and a stated total is not multiplied again", () => {
   const cases = [
@@ -212,4 +215,114 @@ test("search, comparison, alternatives, deals and history ignore prices that can
   db.prepare("INSERT INTO user_staples (user_key, query, quantity, updated_at) VALUES ('u', ?, 1, '')").run(coffee.barcode);
   await recordStapleHistory(db, ["rami_levy"]);
   assert.equal(db.prepare("SELECT promo_price AS p FROM price_history WHERE chain = 'rami_levy'").get().p, null);
+});
+
+test('"ציפר N שח" is N off with a voucher: shown, never counted', async () => {
+  const db = initDb(":memory:");
+  const tuna = { barcode: "7290000000048", name: "מארז טונה", price: 9.9 };
+  const pan = { barcode: "7290000000055", name: "מחבת", price: 134.9 };
+  const stub = { barcode: "7290000000062", name: "פריט", price: 0.01 };
+  for (const [chain, price] of [["keshet", 9.9], ["rami_levy", 8.9]]) {
+    upsertChainPrices(db, { chain, storeId: "1", fileName: "f.gz", channel: "online", priceSource: "online_xml", items: [{ ...tuna, price }, pan, stub] });
+  }
+  upsertChainPromos(db, {
+    chain: "keshet",
+    promos: [
+      { promoId: "a", barcode: tuna.barcode, description: "ציפר 5 שח", minQty: 1, discountedPrice: 5.01 },
+      { promoId: "b", barcode: pan.barcode, description: "ציפר 15 שח", minQty: 2, discountedPrice: 15.01, minPurchaseAmt: 100 },
+      { promoId: "c", barcode: stub.barcode, description: "ציפר 5 שח", minQty: 1, discountedPrice: 5.01 },
+    ],
+  });
+
+  const comp = compareBasket(db, [{ query: tuna.barcode, quantity: 10 }]);
+  const cell = comp.items[0].perChain.keshet;
+  assert.equal(cell.lineTotal, 99);
+  assert.equal(cell.appliedPromo, undefined);
+  assert.deepEqual([cell.promoNote.reason, cell.promoNote.voucherAmount, cell.promoNote.priceWithVoucher], ["voucher", 5, 4.9]);
+  assert.equal(comp.cheapestChain, "rami_levy");
+  // A basket that reaches the minimum purchase still does not count it.
+  const big = compareBasket(db, [{ query: pan.barcode, quantity: 2 }]).items[0].perChain.keshet;
+  assert.equal(big.lineTotal, 269.8);
+  assert.equal(big.promoNote.priceWithVoucher, 119.9);
+
+  const [hit] = searchProducts(db, pan.barcode);
+  assert.equal(hit.cheapestPrice, 134.9);
+  const [shown] = hit.prices.keshet.promos;
+  assert.deepEqual([shown.discountedPrice, shown.requiresVoucher, shown.priceNote], [119.9, true, "voucher"]);
+
+  const deals = findDeals(db);
+  assert.deepEqual(
+    deals.map((d) => [d.name, d.promoTotal, d.discountPercent, d.requiresVoucher]),
+    [["מארז טונה", 4.9, 51, true], ["מחבת", 119.9, 11, true]],
+  );
+
+  db.prepare("UPDATE sync_meta SET history_ready = 1").run();
+  db.prepare("INSERT INTO user_staples (user_key, query, quantity, updated_at) VALUES ('u', ?, 1, '')").run(tuna.barcode);
+  await recordStapleHistory(db, ["keshet"]);
+  assert.equal(db.prepare("SELECT promo_price AS p FROM price_history").get().p, null);
+});
+
+test("stored history points that came from a voucher price are not a low price", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "prices-"));
+  const file = path.join(dir, "p.sqlite");
+  const now = new Date("2026-12-26T10:00:00Z");
+  let db = initDb(file);
+  upsertChainPrices(db, { chain: "keshet", storeId: "1", fileName: "f.gz", items: [coffee] });
+  db.prepare("UPDATE sync_meta SET history_ready = 1, synced_at = ?").run(now.toISOString());
+  const add = db.prepare("INSERT INTO price_history VALUES ('keshet', ?, ?, '1', 19.9, ?, ?)");
+  for (let i = 0; i < 20; i++) {
+    const day = new Date(now.getTime() - i * 86_400_000).toISOString().slice(0, 10);
+    add.run(coffee.barcode, day, i === 5 ? 5.01 : null, i === 5 ? 1 : null);
+  }
+  db.exec("DROP TABLE price_history_voided"); // as an earlier version left it
+  db.close();
+  db = initDb(file);
+  const verdict = getPriceHistoryVerdict(db, { chain: "keshet", barcode: coffee.barcode, now });
+  assert.deepEqual([verdict.lowest90d, verdict.isLowToday], [19.9, true]);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM price_history WHERE promo_price = 5.01").get().n, 1);
+  db.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('"3 ב 1" is not a price', () => {
+  const r = line(15.9, 1, { description: "אבקת כביסה 3 ב 1", discountedPrice: 14.9 });
+  assert.equal(r.lineTotal, 14.9);
+  assert.equal(line(15.9, 1, { description: "אבקת כביסה 3 ב 1", discountedPrice: 14.9, minQty: 2 }).lineTotal, 15.9);
+  assert.equal(line(15.9, 2, { description: "אבקת כביסה 3 ב 1", discountedPrice: 14.9, minQty: 2 }).lineTotal, 29.8);
+  // A stated price still wins over a stored amount off.
+  assert.equal(line(25, 1, { description: 'שמפו 2 ב 1 ב 10 ש"ח', discountedPrice: 15 }).lineTotal, 10);
+  assert.equal(line(25, 1, { description: "שמפו ב 10", discountedPrice: 15 }).lineTotal, 10);
+  assert.equal(parsePayFor("3 במחיר 2 שקלים"), null);
+});
+
+test("coupons come after ordinary deals, and a real bundle stays", () => {
+  const db = initDb(":memory:");
+  const milk = { barcode: "7290000000079", name: "חלב קרטון 1 ליטר", price: 7 };
+  const soup = { barcode: "7290000000086", name: "קוביות מרק", price: 1.5 };
+  upsertChainPrices(db, { chain: "shufersal", storeId: "1", fileName: "f.gz", items: [milk, soup] });
+  upsertChainPromos(db, {
+    chain: "shufersal",
+    promos: [
+      { promoId: "k", barcode: milk.barcode, description: "קופון חלב תנובה קרטון 1לי ב1שח", minQty: 1, discountedPrice: 1, isCoupon: 1 },
+      { promoId: "s", barcode: soup.barcode, description: "קוביות מרק 10 ב 9.90", minQty: 10, discountedPrice: 9.9 },
+    ],
+  });
+  assert.deepEqual(findDeals(db).map((d) => [d.promoTotal, d.isCoupon]), [[9.9, false], [1, true]]);
+  assert.deepEqual(findDeals(db, { query: "ב" }).map((d) => d.isCoupon), [false, true]);
+});
+
+test("a plain vegetable query takes a fresh one over a pickled one", () => {
+  const db = initDb(":memory:");
+  const fresh = { barcode: "101", name: "מלפפון", price: 8, isWeighted: 1, unitQty: 'ק"ג' };
+  const pickled = { barcode: "7290000000093", name: "מלפפון יבנה במלח", price: 3, quantity: 560, unitQty: "גרם" };
+  const sour = { barcode: "7290000000109", name: "מלפפון חמוץ", price: 2, quantity: 560, unitQty: "גרם" };
+  for (const chain of ["keshet", "wolt_market"]) {
+    upsertChainPrices(db, { chain, storeId: "1", fileName: "f.gz", channel: "online", priceSource: "online_xml", items: [fresh, pickled, sour] });
+  }
+  const comp = compareBasket(db, [{ query: "מלפפון", quantity: 1 }], { mode: "cheapest_alternative" });
+  for (const chain of ["keshet", "wolt_market"]) assert.equal(comp.items[0].perChain[chain].name, "מלפפון", chain);
+  assert.equal(searchProducts(db, "מלפפון חמוץ")[0].name, "מלפפון חמוץ");
+  // With no fresh one, the pickled product is still found.
+  db.prepare("DELETE FROM prices WHERE barcode = '101'").run();
+  assert.equal(searchProducts(db, "מלפפון")[0].name, "מלפפון יבנה במלח");
 });

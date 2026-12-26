@@ -112,12 +112,14 @@ function writeRows(db, chain, exactBarcodes, now) {
       promo_price = excluded.promo_price,
       promo_min_qty = excluded.promo_min_qty
   `);
+  const unvoid = db.prepare("DELETE FROM price_history_voided WHERE chain = ? AND barcode = ? AND day = ?");
   const promos = getPromosForBarcodes(db, barcodes);
   for (const barcode of barcodes) {
     // A product missing from today's feed gets no row: an earlier price is never copied forward.
     const row = select.get(chain, barcode);
     if (!row) continue;
     const promo = publicPromoPrice(row, promos.get(`${chain}:${barcode}`) ?? [], now);
+    unvoid.run(chain, barcode, day);
     upsert.run(chain, barcode, day, row.store_id, row.price, promo?.price ?? null, promo?.minQty ?? null);
   }
 }
@@ -152,7 +154,9 @@ export async function recordStapleHistory(db, chains, { now = new Date() } = {})
       const exactBarcodes = queries.filter(isExactQuery);
       for (const chain of chains) writeRows(db, chain, exactBarcodes, now);
     }
-    db.prepare("DELETE FROM price_history WHERE day < ?").run(addDays(today, -RETENTION_DAYS));
+    for (const table of ["price_history", "price_history_voided"]) {
+      db.prepare(`DELETE FROM ${table} WHERE day < ?`).run(addDays(today, -RETENTION_DAYS));
+    }
     db.exec("COMMIT");
   } catch (e) {
     db.exec("ROLLBACK");
@@ -196,7 +200,8 @@ export function getPriceHistoryVerdict(db, { chain, barcode, now = new Date() })
   // The whole retained history: a long promo started before the 90 days judged below.
   const stored = db
     .prepare(
-      `SELECT day, regular_price AS regular, promo_price AS promo, promo_min_qty AS minQty FROM price_history
+      `SELECT day, regular_price AS regular, CASE WHEN v.day IS NULL THEN promo_price END AS promo,
+         promo_min_qty AS minQty FROM price_history AS h LEFT JOIN price_history_voided AS v USING (chain, barcode, day)
        WHERE chain = ? AND barcode = ? AND store_id = ? AND day BETWEEN ? AND ? ORDER BY day`,
     )
     .all(chain, barcode, meta?.storeId ?? "", addDays(today, -RETENTION_DAYS), today);
