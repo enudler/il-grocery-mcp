@@ -1367,6 +1367,11 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
     return [...out];
   };
 
+  // Inside SQL, before its LIMIT: a row of the wrong kind never counts as found, so the fallbacks still run,
+  // and many such rows cannot push the right kind out of the results.
+  const kind = kindCheck(q);
+  if (kind) db.function("is_query_kind", (name) => (kind(name) ? 1 : 0));
+
   const runTokenQuery = (tokList, { useOr = false, minHits = 1 } = {}) => {
     if (!tokList.length) return [];
     const whereClauses = [];
@@ -1479,6 +1484,7 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
       whereClauses.push("chain = ?");
       whereParams.push(chain);
     }
+    if (kind) whereClauses.push("is_query_kind(name)");
 
     const relExpr = scoreParts.join(" + ");
     const sql = `
