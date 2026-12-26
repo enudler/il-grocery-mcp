@@ -19,10 +19,17 @@ const ilDateTimeFmt = new Intl.DateTimeFormat("en-CA", {
   hour12: false,
 });
 
+// Scoring deals asks for the same instant once or more per promotion, and formatting it is slow.
+let lastInstant;
+let lastIsraelIso;
+
 export function getIsraelDateTimeIso(now = new Date()) {
+  if (now.getTime() === lastInstant) return lastIsraelIso;
   const parts = Object.fromEntries(ilDateTimeFmt.formatToParts(now).map((p) => [p.type, p.value]));
   const hour = String(Number(parts.hour) % 24).padStart(2, "0");
-  return `${parts.year}-${parts.month}-${parts.day}T${hour}:${parts.minute}:${parts.second}`;
+  lastInstant = now.getTime();
+  lastIsraelIso = `${parts.year}-${parts.month}-${parts.day}T${hour}:${parts.minute}:${parts.second}`;
+  return lastIsraelIso;
 }
 
 export function isPromoExpired(endDate, now = new Date()) {
