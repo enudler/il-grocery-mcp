@@ -25,6 +25,7 @@ import {
   extractQuerySize,
   quoteDelivery,
   rankChains,
+  cheaperToPay,
   isUniversalBarcode,
   normalizeUnit,
 } from "./db.js";
@@ -643,15 +644,18 @@ export function createServer() {
           : null;
       const affordable = (premium) => premium !== null && premium.paid <= 20 && premium.sizeAdjusted <= 20;
       // An express chain can rank first on the shared items alone, so express is measured against a supermarket.
+      const supermarkets = smart.chains.filter((c) => c.speedTier !== "express" && c.comparedLandedTotal != null);
       const supermarket =
-        smart.chains
-          .filter((c) => c.speedTier !== "express" && c.comparedLandedTotal != null)
-          .sort(
-            (a, b) =>
-              Number(a.belowMinOrder === true) - Number(b.belowMinOrder === true) || a.comparedLandedTotal - b.comparedLandedTotal,
-          )[0] ?? null;
+        [...supermarkets].sort(
+          (a, b) =>
+            Number(a.belowMinOrder === true) - Number(b.belowMinOrder === true) || a.comparedLandedTotal - b.comparedLandedTotal,
+        )[0] ?? null;
       let recommended = bestSmart;
-      let recommendationReason = "Lowest total landed cost (basket + delivery) with smart swaps & active promos.";
+      // The winner is picked on the compared items, so it is not always the lowest amount to pay.
+      const cheaper = bestSmart && cheaperToPay(smart.chains, bestSmart);
+      let recommendationReason = cheaper
+        ? `${bestSmart.chain} is cheapest on the items that could be compared, with smart swaps & active promos, but ${cheaper.chain} costs ₪${Math.round((bestSmart.landedTotal - cheaper.landedTotal) * 100) / 100} less in total (basket + delivery) with ${cheaper.matched} of ${list.length} items.`
+        : "Lowest total landed cost (basket + delivery) with smart swaps & active promos.";
       if (priority === "fastest" && fastestExpress) {
         recommended = fastestExpress;
         recommendationReason = `Fastest express delivery (${fastestExpress.typicalSpeed}).`;
@@ -659,8 +663,17 @@ export function createServer() {
         const premium = premiumOver(fastestExpress, supermarket ?? bestSmart);
         if (affordable(premium) && fastestExpress.belowMinOrder !== true && fastestExpress.matched >= bestSmart.matched) {
           recommended = fastestExpress;
-          const price = premium.paid > 0 ? `is only ₪${premium.paid} more than` : "costs no more than";
-          recommendationReason = `Express delivery (${fastestExpress.typicalSpeed}) ${price} the cheapest supermarket.`;
+          // A price is quoted only against a supermarket matching as many items: the cheapest one to pay.
+          const peer = supermarkets
+            .filter((c) => c.matched === fastestExpress.matched)
+            .sort((a, b) => Number(a.belowMinOrder === true) - Number(b.belowMinOrder === true) || a.landedTotal - b.landedTotal)[0];
+          let price = "";
+          if (peer) {
+            const more = Math.round((fastestExpress.landedTotal - peer.landedTotal) * 100) / 100;
+            const difference = more > 0 ? `is ${more <= 20 ? "only " : ""}₪${more} more than` : "costs no more than";
+            price = ` ${difference} the cheapest supermarket`;
+          }
+          recommendationReason = `Express delivery (${fastestExpress.typicalSpeed})${price}.`;
         } else if (bestSmart.speedTier === "express" && supermarket && supermarket.belowMinOrder !== true) {
           const own = premiumOver(bestSmart, supermarket);
           if (!affordable(own) && supermarket.matched >= bestSmart.matched) {

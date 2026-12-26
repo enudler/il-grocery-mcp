@@ -1860,6 +1860,21 @@ function describeAdjustment(row, reference, eligible) {
 }
 
 /**
+ * Of the compared chains that match at least as many items as `chain` and can be ordered from, the one
+ * with the lowest amount paid, when that is less than `chain` costs; otherwise null.
+ */
+export function cheaperToPay(chains, chain) {
+  return (
+    chains
+      .filter(
+        (c) =>
+          c.comparedLandedTotal != null && c.matched >= chain.matched && c.belowMinOrder !== true && c.landedTotal < chain.landedTotal,
+      )
+      .sort((a, b) => a.landedTotal - b.landedTotal)[0] ?? null
+  );
+}
+
+/**
  * Rank chain entries and pick the cheapest. Only chains with near-top coverage are compared, on the
  * items they all carry and on size-adjusted prices; a basket below a known minimum order ranks after
  * the others. When they have too little in common there is no winner and the note says why.
@@ -1974,6 +1989,12 @@ export function rankChains(chains, itemRows, itemCount) {
       if (c !== winner && c.belowMinOrder === true && c.comparedLandedTotal < winner.comparedLandedTotal) {
         notes.push(`${c.chain} was cheaper, but its basket of ₪${c.total} is below its ₪${c.minOrder} minimum order.`);
       }
+    }
+    const cheaper = cheaperToPay(chains, winner);
+    if (cheaper) {
+      notes.push(
+        `${winner.chain} is cheapest on the items that could be compared, but ${cheaper.chain} costs ₪${round2(winner.landedTotal - cheaper.landedTotal)} less in total.`,
+      );
     }
     if (winner.belowMinOrder === true) {
       notes.push(`${winner.chain} cannot be ordered as is: its basket of ₪${winner.total} is below its ₪${winner.minOrder} minimum order.`);

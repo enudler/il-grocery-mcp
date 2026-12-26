@@ -262,3 +262,100 @@ test("balanced picks express only on what is really paid, size-adjusted too", as
   assert.equal(close.savingsSummary.fastestExpress.premiumVsCheapest, 8.1);
   assert.match(close.recommended.reason, /only ₪8\.1 more/);
 });
+
+async function planShop(t) {
+  const { getDb, upsertChainPrices } = await import("../src/db.js");
+  const { createServer } = await import("../src/index.js");
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    throw new Error("no network in tests");
+  };
+  t.after(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "t", version: "0" });
+  await Promise.all([createServer().connect(a), client.connect(b)]);
+  t.after(() => client.close());
+  const db = getDb();
+  return {
+    // Each chain gets a list of [product name, price]; the same name has the same barcode everywhere.
+    seed: (chains) => {
+      db.exec("DELETE FROM prices; DELETE FROM sync_meta");
+      for (const [n, [chain, rows]] of Object.entries(chains).entries()) {
+        const items = rows.map(([name, price]) => {
+          // Unsized products get a barcode of their own at each chain, so they cannot be compared.
+          const code = [...name].reduce((sum, ch) => sum + ch.codePointAt(0), 0);
+          const barcode = String(7290000000000 + code * 100 + (name.includes("גרם") ? 0 : n + 1));
+          return { barcode, name, price };
+        });
+        upsertChainPrices(db, { chain, storeId: "1", channel: "online", fileName: "test.xml", items });
+      }
+    },
+    call: async (args) => JSON.parse((await client.callTool({ name: "grocery_plan_shop", arguments: args })).content[0].text),
+  };
+}
+
+test("plan_shop says lowest total cost only when that is true", async (t) => {
+  const { CHAIN_PROFILES } = await import("../src/db.js");
+  const { seed, call } = await planShop(t);
+  const items = [{ query: "קפה טחון" }, { query: "עוגיות" }];
+  const shop = (coffee, cookies) => [["קפה טחון 1000 גרם", coffee], ["עוגיות", cookies]];
+  const lowest = /^Lowest total landed cost/;
+
+  // The express winner is cheapest on the coffee alone; the unsized cookies make it far dearer to pay.
+  seed({ shufersal: shop(40, 10), wolt_market: shop(40, 200) });
+  const express = await call({ items, priority: "cheapest" });
+  assert.equal(express.recommended.chain, "wolt_market");
+  assert.doesNotMatch(express.recommended.reason, lowest);
+  assert.match(express.recommended.reason, /^wolt_market is cheapest on the items that could be compared.*shufersal costs ₪168\.1 less in total/);
+  assert.match(express.cheapestChainNote, /shufersal costs ₪168\.1 less in total/);
+
+  seed({ shufersal: shop(40, 10), rami_levy: shop(39, 200) });
+  for (const priority of ["cheapest", "balanced"]) {
+    const plan = await call({ items, priority });
+    assert.equal(plan.recommended.chain, "rami_levy", priority);
+    assert.match(plan.recommended.reason, /shufersal costs ₪189 less in total/, priority);
+  }
+
+  seed({ shufersal: shop(40, 10), rami_levy: shop(39, 10) });
+  const truly = await call({ items, priority: "cheapest" });
+  assert.match(truly.recommended.reason, lowest);
+  assert.doesNotMatch(truly.cheapestChainNote, /less in total/);
+
+  // A chain that costs less but cannot be ordered from does not count.
+  const original = CHAIN_PROFILES.shufersal;
+  CHAIN_PROFILES.shufersal = { ...original, minOrder: 100, minOrderSource: "https://example.test/terms", minOrderCheckedAt: "2026-12-24" };
+  t.after(() => {
+    CHAIN_PROFILES.shufersal = original;
+  });
+  seed({ shufersal: shop(40, 10), rami_levy: shop(39, 200) });
+  const unorderable = await call({ items, priority: "cheapest" });
+  assert.match(unorderable.recommended.reason, lowest);
+});
+
+test("plan_shop quotes express only against a supermarket matching as many items", async (t) => {
+  const { seed, call } = await planShop(t);
+  const names = ["קפה", "שמן", "אורז", "קמח", "סוכר"].map((name) => `${name} 1000 גרם`);
+  const items = names.map((name) => ({ query: name.split(" ")[0] }));
+  const shop = (count, price) => names.slice(0, count).map((name) => [name, price]);
+  const bare = /^Express delivery \([^)]*\)\.$/;
+
+  // A compared supermarket with more of the items, then one with too few to be compared.
+  for (const count of [5, 2]) {
+    seed({ wolt_market: shop(4, 16), shufersal: shop(count, 22) });
+    const plan = await call({ items });
+    assert.equal(plan.recommended.chain, "wolt_market", `${count} items`);
+    assert.match(plan.recommended.reason, bare, `${count} items`);
+  }
+
+  // rami_levy is the cheapest compared supermarket but has fewer items: shufersal is the one quoted.
+  seed({ wolt_market: shop(5, 16), shufersal: shop(5, 20), rami_levy: shop(4, 17) });
+  const peer = await call({ items });
+  assert.equal(peer.recommended.chain, "wolt_market");
+  assert.match(peer.recommended.reason, /\) costs no more than the cheapest supermarket\.$/);
+});
