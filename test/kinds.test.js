@@ -20,6 +20,10 @@ test("shortened olive oil names are written out", () => {
     ["ש.זית כתית 750", "שמן זית כתית 750"],
     ["ש. זית", "שמן זית"],
     ["שזית 750 מל", "שמן זית 750 ml"],
+    ["שמ.זית ארומה זית ירוק750", "שמן זית ארומה זית ירוק 750"],
+    ["תרסיס ש.זית170מ\"ל שקדיה", "תרסיס שמן זית 170 ml שקדיה"],
+    ["טונה בש.זית סטארקיסט80*3", "טונה בשמן זית סטארקיסט 80 3"],
+    ["טונה בשזית 160 גרם", "טונה בשמן זית 160 g"],
     ["שמןזית 750 מל", "שמן זית 750 ml"],
     ["שמן ז.כתית 750מל", "שמן זית כתית 750 ml"],
     ["שזיף מיובש", "שזיף מיובש"],
@@ -220,6 +224,7 @@ const PAIRS = [
   ["חלב שיבולת שועל 1 ליטר", "שיבולת שועל דקה 1 קג", "משקה שיבולת שועל 1 ליטר", "fails (search only)"],
   ["חלב שיבולת שועל", "שיבולת שועל דקה", "משקה שיבולת שועל", "fails (search only)"],
   ["חלב סויה", "פולי סויה", "משקה סויה", "already worked"],
+  ["חלב קוקוס", "משקה קוקוס ואננס", "חלב קוקוס", "already worked"],
 ];
 
 PAIRS.forEach(([query, wrong, right, before], i) => {
@@ -264,7 +269,8 @@ const ORDINARY = [
   "ספגטי 500 גרם", "רסק עגבניות 260 גרם", "עגבניות מרוסקות 800 גרם", "חומוס 400 גרם", "טחינה גולמית 500 גרם",
   "סוכר לבן 1 קג", "מלח שולחן 1 קג", "דבש טהור 500 גרם", "חומץ תפוחים 750 מל", "קולה זירו 1.5 ליטר",
   "מיץ תפוזים 1 ליטר", "פילה סלמון", "חזה עוף טרי", "בשר בקר טחון", "רוסטביף", "פפריקה מתוקה", "שוקולד מריר 100 גרם",
-  "נייר טואלט 32 גלילים",
+  "נייר טואלט 32 גלילים", "משקה קוקוס ואננס", "משקה קפה קר שיבולת ש", "סרדין מרוקאי בשמן בד", "סרדינים בשמן צמחי פו",
+  "לאבנה ש.זית וזעתר", "פלמוליב מוצק ש.זית", "ק.נתחי טונה ש.זית צנצ160ג", "אלפרו בריסטה שיבולת", "נוזל אגוזי קוקוס 400 מ\"ל",
 ];
 
 test("ordinary names of many kinds each find themselves in all modes", () => {
@@ -306,4 +312,102 @@ test("a plant drink is compared with the plant milk on the same shelf", () => {
     ],
   });
   assert.equal(cell(db, { query: "חלב שיבולת שועל 1 ליטר" }, "cheapest_alternative").barcode, "7290000040002");
+});
+
+// Real product names from the price comparison at code review.
+const found = (shelf, query) => {
+  const db = dbWith({ shufersal: shelf.map((name, i) => ({ barcode: String(7290000050000 + i), name, price: 10 + i })) });
+  return {
+    search: searchProducts(db, query).map((e) => e.name),
+    exact: cell(db, { query }, "exact")?.name ?? null,
+    cheapest: cell(db, { query }, "cheapest_alternative")?.name ?? null,
+    cheaper: findCheaperAlternatives(db, query).alternatives.map((a) => a.name),
+    live: filterByKind(query, shelf.map((name) => ({ name }))).map((i) => i.name),
+  };
+};
+
+function neverGives(query, wrong) {
+  for (const name of wrong) {
+    assert.deepEqual(found([name], query), { search: [], exact: null, cheapest: null, cheaper: [], live: [] }, `${query} / ${name}`);
+  }
+}
+
+function gives(query, right) {
+  for (const name of right) {
+    const res = found([name], query);
+    assert.deepEqual([res.search, res.exact, res.cheapest, res.live], [[name], name, name, [name]], `${query} / ${name}`);
+  }
+}
+
+/** `later` is cheaper, and is taken only when `plain` is not on the shelf. */
+function prefers(query, plain, later) {
+  gives(query, [plain, later]);
+  const res = found([later, plain], query);
+  assert.deepEqual([res.search[0], res.exact, res.cheapest, res.live[0]], [plain, plain, plain, plain], `${query} / ${later}`);
+  assert.ok(!res.cheaper.includes(later), `${query} / ${later}`);
+}
+
+test("coconut milk is never a coconut drink", () => {
+  const drinks = ["משקה מי קוקוס באלי", "משקה תות וג׳לי קוקוס ניקו ניקו", "משקה קוקוס בקרטונית", "ויטסי משקה קוקוס", "משקה קוקוס ואננס"];
+  neverGives("חלב קוקוס", drinks);
+  gives("חלב קוקוס", ["חלב קוקוס AROY-D 250", 'נוזל אגוזי קוקוס 400 מ"ל']);
+});
+
+test("a plant milk is never coffee, chocolate, a flavoured drink or yogurt", () => {
+  neverGives("חלב שיבולת שועל", ["משקה קפה קר שיבולת ש", "משקה אייס קפה שיבולת שועל אלטרנטיב - 1 ליטר"]);
+  for (const [query, kind] of [["חלב שיבולת שועל", "שיבולת שועל"], ["חלב שקדים", "שקדים"], ["חלב סויה", "סויה"], ["חלב אורז", "אורז"], ["חלב קוקוס", "קוקוס"]]) {
+    neverGives(query, [`משקה קפה ${kind}`, `חלב ${kind} שוקו`, `משקה בטעם ${kind}`, `יוגורט חלב ${kind}`]);
+  }
+  gives("חלב שיבולת שועל", ["אוטלי משקה שיבולת שו", "אלפרו בריסטה שיבולת"]);
+  gives("חלב סויה", ["משקה בריסטה סויה 1ל EVAN"]);
+});
+
+test("a משקה query asks for the plant milk, plain before flavoured", () => {
+  neverGives("משקה שיבולת שועל", ["שיבולת שועל דקה"]);
+  neverGives("משקה שקדים", ["שקדים טבעיים"]);
+  neverGives("משקה סויה", ["פולי סויה"]);
+  gives("משקה סויה", ["משקה סויה", "חלב סויה"]);
+  for (const query of ["משקה שיבולת שועל", "חלב שיבולת שועל"]) {
+    prefers(query, "משקה שיבולת שועל", "משקה שיבולת שועל וני");
+  }
+  gives("משקה שיבולת שועל וני", ["משקה שיבולת שועל וני"]);
+});
+
+test("a mix of plant milks comes only when there is no plain one", () => {
+  prefers("חלב אורז", "משקה אורז 1 ליטר - ק", "משקה שקדים ואורז איש");
+});
+
+test("shortened olive oil is read in tuna and oil, but tuna, soap and labane are not oil", () => {
+  gives("טונה בשמן זית", ["טונה בש.זית סטארקיסט80*3", "ק.נתחי טונה ש.זית צנצ160ג", "טונה בשזית 160 גרם"]);
+  gives("שמן זית", ["שמ.זית ארומה זית ירוק750", 'תרסיס ש.זית170מ"ל שקדיה', "שמן זית כתית"]);
+  gives("שמן קוקוס", ["שמן קוקוס מוצק"]);
+  neverGives("שמן זית", [
+    "טונה בש.זית סטארקיסט80*3", "ק.נתחי טונה ש.זית צנצ160ג", "פלמוליב מוצק ש.זית", "לאבנה ש.זית וזעתר", "זיתים ירוקים ש.זית",
+  ]);
+  for (const name of ["ק.נתחי טונה ש.זית צנצ160ג", "פלמוליב מוצק ש.זית", "לאבנה ש.זית וזעתר"]) gives(name, [name]);
+});
+
+test("sardines in olive oil: never vegetable oil, and an unnamed oil only after olive", () => {
+  neverGives("סרדינים בשמן זית", ["סרדין בשמן צמחי 90 ג", "סרדינים בשמן צמחי פו", "טונה בשמן זית", "סרדינים במים"]);
+  prefers("סרדינים בשמן זית", "סרדינים בשמן זית", "סרדין מרוקאי בשמן בד");
+  // One chain has olive oil and another does not say which oil: each still has its sardines.
+  const db = dbWith({
+    shufersal: [{ barcode: "7290000060001", name: "סרדינים בשמן זית", price: 12 }],
+    rami_levy: [{ barcode: "7290000060002", name: "סרדין מרוקאי בשמן בד", price: 8 }],
+  });
+  for (const mode of MODES) assert.equal(cell(db, { query: "סרדינים בשמן זית" }, mode, "rami_levy")?.barcode, "7290000060002", mode);
+});
+
+test("each chain's wording of a plant milk is found, beside other chains' fuller names", () => {
+  const cases = [
+    ["חלב שיבולת שועל", "חלב שיבולת שועל 1 ליטר", "אלפרו בריסטה שיבולת"],
+    ["חלב קוקוס", "חלב קוקוס AROY-D 250", 'נוזל אגוזי קוקוס 400 מ"ל'],
+  ];
+  for (const [query, full, short] of cases) {
+    const db = dbWith({
+      shufersal: [{ barcode: "7290000070001", name: full, price: 10 }],
+      rami_levy: [{ barcode: "7290000070002", name: short, price: 12 }],
+    });
+    for (const mode of MODES) assert.equal(cell(db, { query }, mode, "rami_levy")?.name, short, `${query} / ${mode}`);
+  }
 });

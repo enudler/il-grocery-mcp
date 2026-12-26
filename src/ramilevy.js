@@ -231,7 +231,7 @@ export function filterAndRankRamiLevyLiveItems(query, items = []) {
   const withCore = scored.filter((s) => s.coreHits > 0);
   const pool = withCore.length ? withCore : scored;
   pool.sort((a, b) => b.coreHits - a.coreHits || b.allHits - a.allHits);
-  return pool.map((s) => s.it);
+  return filterByKind(q, pool.map((s) => s.it));
 }
 
 export async function searchRamiLevyCatalog(query, { store, limit = 15, customer = null, strict = false } = {}) {
