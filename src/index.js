@@ -485,6 +485,9 @@ export function annotationsForTool(name) {
 
 const ITEM_RULES =
   " An item is the food that was asked for or it is missing: `perChain` is then null and `notPicked[chain]` gives a `code` (not_found, not_the_item, other_size, unconfirmed) and a `reason`. With other_size or unconfirmed it also has `offered`, the closest product: ask the user before taking it, it is in no total.";
+const PRICE_NOTE_RULE = " A price marked by `promoNote` or `priceNote` is not to be quoted as the price.";
+const DEAL_CONDITION_RULE = " A deal marked `isCoupon` or `requiresVoucher` applies only with that coupon or voucher: say so when quoting it." +
+  " On a `requiresVoucher` deal, `promoTotal` is one unit's price less the voucher amount, not the total for `minQty` units.";
 const CHEAPEST_RULES =
   " `cheapestChain` can be null: then do not name a cheapest store, give the reason in `cheapestChainNote`. Show pack sizes; `total` is the amount paid.";
 
@@ -523,7 +526,7 @@ export function createServer() {
 
   server.tool(
     "grocery_search",
-    `Relevance-ranked Israeli grocery search by Hebrew/English name or barcode across all ${ALL_CHAINS.length} synced supermarkets, with unit prices, weighted flags, active promotions, and coupons.`,
+    `Relevance-ranked Israeli grocery search by Hebrew/English name or barcode across all ${ALL_CHAINS.length} synced supermarkets, with unit prices, weighted flags, active promotions, and coupons.` + PRICE_NOTE_RULE,
     {
       query: z.string().min(1).describe("Product name (e.g. 'קוטג תנובה 5%', 'ענבים', 'סלמון') or barcode"),
       chain: ChainEnum.optional().describe("Optional chain filter"),
@@ -541,7 +544,7 @@ export function createServer() {
 
   server.tool(
     "grocery_compare_basket",
-    `Compare a full shopping list across all ${ALL_CHAINS.length} synced Israeli supermarkets. Includes landed cost (basket + estimated delivery fee), common-items totals, stock-up promo tips, split-basket savings alert, exact vs cheapest_alternative mode, promos, coupons, and unit prices. Tell the user the date each delivery fee was checked, say when a fee is unverified, and warn when the basket is below a chain's minimum order.` + ITEM_RULES + CHEAPEST_RULES,
+    `Compare a full shopping list across all ${ALL_CHAINS.length} synced Israeli supermarkets. Includes landed cost (basket + estimated delivery fee), common-items totals, stock-up promo tips, split-basket savings alert, exact vs cheapest_alternative mode, promos, coupons, and unit prices. Tell the user the date each delivery fee was checked, say when a fee is unverified, and warn when the basket is below a chain's minimum order.` + ITEM_RULES + CHEAPEST_RULES + PRICE_NOTE_RULE,
     {
       items: z.array(
         z.object({
@@ -591,7 +594,7 @@ export function createServer() {
   // ---- Flagship "Pay Less & Get Quickly" Planner ----
   server.tool(
     "grocery_plan_shop",
-    "All-in-one shopping planner optimized for paying less and getting groceries quickly. Compares all Israeli delivery supermarkets (including express Wolt Market 20-40 min & AM:PM), computes landed cost (basket + delivery fee), exact vs private-label swap savings, stock-up promo tips, split-basket savings, and live delivery slots/branches. Tell the user the date each delivery fee was checked, say when a fee is unverified, and warn when the basket is below a chain's minimum order." + ITEM_RULES + CHEAPEST_RULES,
+    "All-in-one shopping planner optimized for paying less and getting groceries quickly. Compares all Israeli delivery supermarkets (including express Wolt Market 20-40 min & AM:PM), computes landed cost (basket + delivery fee), exact vs private-label swap savings, stock-up promo tips, split-basket savings, and live delivery slots/branches. Tell the user the date each delivery fee was checked, say when a fee is unverified, and warn when the basket is below a chain's minimum order." + ITEM_RULES + CHEAPEST_RULES + PRICE_NOTE_RULE,
     {
       items: z
         .array(
@@ -900,7 +903,7 @@ export function createServer() {
 
   server.tool(
     "grocery_find_deals",
-    `Find the biggest active promotions and coupons across all ${ALL_CHAINS.length} Israeli supermarkets, filterable by keyword, chain, or couponsOnly.`,
+    `Find the biggest active promotions and coupons across all ${ALL_CHAINS.length} Israeli supermarkets, filterable by keyword, chain, or couponsOnly.` + PRICE_NOTE_RULE + DEAL_CONDITION_RULE,
     {
       query: z.string().default("").describe("Optional category/product keyword (e.g. 'שמן זית', 'חלב', 'קפה')"),
       chain: ChainEnum.optional().describe("Optional chain filter"),

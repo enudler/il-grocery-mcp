@@ -295,7 +295,7 @@ test("regression: brand stripping preserves chicken, promo math handles minQty/R
   const rRate = computeBestLineTotal(10, 3, [{ description: "50% על 2", minQty: 2, discountRate: 50 }]);
   assert.equal(rRate.lineTotal, 20); // 2 * 5 + 1 * 10
 
-  // RewardType=3 (₪5 off 2 units)
+  // "ש\"ח הנחה" (₪5 off 2 units)
   const rAmt = computeBestLineTotal(10, 2, [{ description: '5 ש"ח הנחה בקניית 2', minQty: 2, discountedPrice: 5, rewardType: 3 }]);
   assert.equal(rAmt.lineTotal, 15); // 20 - 5
 
@@ -1086,8 +1086,7 @@ test("P0 #7, P1 #8, P2 #10: deterministic unit normalization, equivalent_alterna
         <PromotionDescription>משלוח חינם בהזמנה מעל 750 שח</PromotionDescription>
         <PromotionEndDateTime>2099-12-31T23:59:00</PromotionEndDateTime>
         <MinimumOrderAmount>750</MinimumOrderAmount>
-        <RewardType>0</RewardType>
-        <Groups><Group><PromotionItems><PromotionItem><ItemCode>7290000041445</ItemCode><MinQty>1</MinQty></PromotionItem></PromotionItems></Group></Groups>
+        <Groups><Group><PromotionItems><PromotionItem><ItemCode>7290000041445</ItemCode><RewardType>0</RewardType><MinQty>1</MinQty></PromotionItem></PromotionItems></Group></Groups>
       </Promotion>
     </Promotions></Root>`;
   assert.equal(parsePromoXml(shipXml).length, 0);

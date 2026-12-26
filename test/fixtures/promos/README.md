@@ -30,5 +30,7 @@ assumed to match the other Cerberus chains and is unverified.
 - **`RedemptionLimit`** counts redemptions: Hazi Hinam "2 ק"ג ב 50" has `MinQty` 2, `RedemptionLimit` 4, `MaxQty` 8.
   Weighted items in Rami Levy and Carrefour have a nominal `MinQty` of `0.010`; there the limit equals `MaxQty`, so a
   redemption below one unit counts as one unit.
+- **`MinPurchaseAmount`** sits in `<Group>`, not in the promotion header, and applies to that group's items only
+  (Keshet: `100.00` on "בקניה 100 שח קבל צידנית"; `0.00` = none).
 - **Empty file:** none was seen. An empty `<Promotions>` container (open and close tags, or self-closed) is assumed.
   Every real file uses `<Promotions>`.

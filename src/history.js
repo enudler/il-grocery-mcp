@@ -6,6 +6,7 @@ import {
   computeBestLineTotal,
   normalizePromo,
   getPromosForBarcodes,
+  parsePayFor,
   getIsraelDateTimeIso,
   isUniversalBarcode,
   isShortPlu,
@@ -80,8 +81,14 @@ function publicPromoPrice(row, promos, now) {
   let best = null;
   for (const promo of promos) {
     const normalized = normalizePromo(promo, { price: row.price });
-    const qty = Math.max(1, normalized.minQty);
-    const result = computeBestLineTotal(row.price, qty, [normalized], { regularUnitMeasurePrice: row.unit_price, now });
+    const payFor = parsePayFor(normalized.description);
+    // A weight offer is priced per kg bought; a count offer needs its whole set.
+    const qty = Math.max(1, payFor ? payFor.buy : normalized.minQty);
+    const result = computeBestLineTotal(row.price, qty, [normalized], {
+      regularUnitMeasurePrice: row.unit_price,
+      weighted: Boolean(row.is_weighted),
+      now,
+    });
     const unit = round2(result.lineTotal / qty);
     if (!result.appliedPromo || !(unit < row.price && unit > row.price * 0.05)) continue;
     if (!best || unit < best.price) best = { price: unit, minQty: qty };
@@ -95,7 +102,7 @@ function writeRows(db, chain, exactBarcodes, now) {
   const day = israelDay(new Date(meta.syncedAt));
   const tracked = db.prepare("SELECT DISTINCT barcode FROM staple_tracked WHERE chain = ?").all(chain);
   const barcodes = [...new Set([...exactBarcodes, ...tracked.map((r) => r.barcode)])];
-  const select = db.prepare("SELECT store_id, price, unit_price FROM prices WHERE chain = ? AND barcode = ?");
+  const select = db.prepare("SELECT store_id, price, unit_price, is_weighted FROM prices WHERE chain = ? AND barcode = ?");
   const upsert = db.prepare(`
     INSERT INTO price_history (chain, barcode, day, store_id, regular_price, promo_price, promo_min_qty)
     VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -105,12 +112,14 @@ function writeRows(db, chain, exactBarcodes, now) {
       promo_price = excluded.promo_price,
       promo_min_qty = excluded.promo_min_qty
   `);
+  const unvoid = db.prepare("DELETE FROM price_history_voided WHERE chain = ? AND barcode = ? AND day = ?");
   const promos = getPromosForBarcodes(db, barcodes);
   for (const barcode of barcodes) {
     // A product missing from today's feed gets no row: an earlier price is never copied forward.
     const row = select.get(chain, barcode);
     if (!row) continue;
     const promo = publicPromoPrice(row, promos.get(`${chain}:${barcode}`) ?? [], now);
+    unvoid.run(chain, barcode, day);
     upsert.run(chain, barcode, day, row.store_id, row.price, promo?.price ?? null, promo?.minQty ?? null);
   }
 }
@@ -145,7 +154,9 @@ export async function recordStapleHistory(db, chains, { now = new Date() } = {})
       const exactBarcodes = queries.filter(isExactQuery);
       for (const chain of chains) writeRows(db, chain, exactBarcodes, now);
     }
-    db.prepare("DELETE FROM price_history WHERE day < ?").run(addDays(today, -RETENTION_DAYS));
+    for (const table of ["price_history", "price_history_voided"]) {
+      db.prepare(`DELETE FROM ${table} WHERE day < ?`).run(addDays(today, -RETENTION_DAYS));
+    }
     db.exec("COMMIT");
   } catch (e) {
     db.exec("ROLLBACK");
@@ -189,7 +200,8 @@ export function getPriceHistoryVerdict(db, { chain, barcode, now = new Date() })
   // The whole retained history: a long promo started before the 90 days judged below.
   const stored = db
     .prepare(
-      `SELECT day, regular_price AS regular, promo_price AS promo, promo_min_qty AS minQty FROM price_history
+      `SELECT day, regular_price AS regular, CASE WHEN v.day IS NULL THEN promo_price END AS promo,
+         promo_min_qty AS minQty FROM price_history AS h LEFT JOIN price_history_voided AS v USING (chain, barcode, day)
        WHERE chain = ? AND barcode = ? AND store_id = ? AND day BETWEEN ? AND ? ORDER BY day`,
     )
     .all(chain, barcode, meta?.storeId ?? "", addDays(today, -RETENTION_DAYS), today);

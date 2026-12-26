@@ -10,6 +10,9 @@ Unofficial. Not affiliated with any supermarket chain.
 - Compares prices and promotions across 8 chains that deliver online, using the official price-transparency feeds (`PriceFull`, `PromoFull`, `StoresFull`). It prefers each chain's online-store feed and skips Eilat (VAT-free) branches. Price comparisons leave out club-only promotions and coupons unless you ask for them.
 - Prices a whole shopping list per chain, with an estimated delivery fee, cheaper same-size or private-label swaps, multi-buy tips, and a split-basket tip when using two stores saves at least ₪25 after delivery fees.
 - Applies a promotion only while it is active (start and end, weekdays, Israel time) and only up to its quantity or redemption limit. When a chain's promotions cannot be downloaded, its old ones are removed, totals use regular prices and the answer says so (`promoWarning`). Promotions taken from another branch's file carry `otherBranchStoreId`.
+- Counts a promotion with a minimum purchase only when the basket reaches it, and leaves out a promotion price that cannot be real or looks too low to trust. The line then carries `promoNote` (search results: `priceNote`) saying why. "Buy 400 g, pay for 300 g" offers are worked out from their text.
+- Reads Keshet's "ציפר N שח" as N ₪ off with a voucher. It is shown (`requiresVoucher`, or a `voucher` note) but never counted in totals, the cheapest chain or price history. Deals that need a coupon or a voucher are listed after ordinary ones.
+- Does not take a pickled product for a plain vegetable search while a fresh one matches.
 - Searches a chain's live online catalog for current price and stock.
 - Never swaps a named kind of oil, rice, milk, flour, coffee or tuna for another (olive oil is not canola, plain milk is cow milk), so the item may show as missing.
 - Reads your orders and delivery slots, and re-prices your last order across all chains.
