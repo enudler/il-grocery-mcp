@@ -40,7 +40,7 @@ test("a version 4 database gets its stored names rebuilt", () => {
   db.close();
   const upgraded = initDb(file);
   assert.equal(upgraded.prepare("SELECT norm_name FROM prices").get().norm_name, "שמן זית כתית 750");
-  assert.equal(upgraded.prepare("PRAGMA user_version").get().user_version, 5);
+  assert.equal(upgraded.prepare("PRAGMA user_version").get().user_version, 6);
   upgraded.close();
 });
 
@@ -379,7 +379,11 @@ test("a mix of plant milks comes only when there is no plain one", () => {
 
 test("shortened olive oil is read in tuna and oil, but tuna, soap and labane are not oil", () => {
   gives("טונה בשמן זית", ["טונה בש.זית סטארקיסט80*3", "ק.נתחי טונה ש.זית צנצ160ג", "טונה בשזית 160 גרם"]);
-  gives("שמן זית", ["שמ.זית ארומה זית ירוק750", 'תרסיס ש.זית170מ"ל שקדיה', "שמן זית כתית"]);
+  gives("שמן זית", ["שמ.זית ארומה זית ירוק750", "שמן זית כתית"]);
+  // A spray is a special form: found when asked for, never for the plain oil.
+  gives("תרסיס שמן זית", ['תרסיס ש.זית170מ"ל שקדיה']);
+  const spray = dbWith({ shufersal: [{ barcode: "7290000060009", name: 'תרסיס ש.זית170מ"ל שקדיה', price: 9 }] });
+  for (const mode of MODES) assert.equal(cell(spray, { query: "שמן זית" }, mode), null, mode);
   gives("שמן קוקוס", ["שמן קוקוס מוצק"]);
   neverGives("שמן זית", [
     "טונה בש.זית סטארקיסט80*3", "ק.נתחי טונה ש.זית צנצ160ג", "פלמוליב מוצק ש.זית", "לאבנה ש.זית וזעתר", "זיתים ירוקים ש.זית",

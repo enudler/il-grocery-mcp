@@ -715,9 +715,12 @@ test("unit pricing & cheapest_alternative: normalizeUnit outliers and mixed-unit
       { barcode: "7290119672318", name: "שמן קנולה", price: 8.9, quantity: 0, unitQty: "" },
     ],
   });
-  const cmp = compareBasket(db, [{ query: "שמן קנולה 1 ליטר", quantity: 1 }], { mode: "cheapest_alternative" });
+  const cmp = compareBasket(db, [{ query: "שמן קנולה", quantity: 1 }], { mode: "cheapest_alternative" });
   assert.equal(cmp.items[0].perChain.rami_levy.barcode, "7290119672318");
   assert.equal(cmp.items[0].perChain.rami_levy.lineTotal, 8.9);
+  // When a size is asked for, a pack that may or may not be that size is not picked over one that is.
+  const sized = compareBasket(db, [{ query: "שמן קנולה 1 ליטר", quantity: 1 }], { mode: "cheapest_alternative" });
+  assert.equal(sized.items[0].perChain.rami_levy.barcode, "7290000001");
 });
 
 test("cart & basket comparison: Rami Levy cart cleanup/barcodes, live cart propagation, commonItemsLandedTotal, and compact mode", async () => {

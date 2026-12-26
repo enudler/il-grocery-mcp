@@ -1,0 +1,69 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { compareBasket, findCheaperAlternatives, initDb, judgeLiveItem, pickForCart, upsertChainPrices } from "../src/db.js";
+import { judge, parseIntent, wordForms } from "../src/match.js";
+
+const verdict = (query, name, extra = {}) =>
+  judge(parseIntent(query), { ownName: name, baseKind: "volume", baseSize: 1000, ...extra }).verdict;
+
+test("wordForms covers singular and plural, and never cuts a word to one letter", () => {
+  assert.ok(wordForms("עגבניות").includes("עגבניה"));
+  assert.ok(wordForms("מלפפון").includes("מלפפונימ"));
+  assert.ok(!wordForms("תה").includes("ת"));
+});
+
+test("judge gives each of its verdicts", () => {
+  assert.equal(verdict("חלב 3%", "חלב טרי 3% 1 ליטר"), "ok");
+  assert.equal(verdict("חלב 3%", "חלב טרי 1 ליטר"), "unconfirmed");
+  assert.equal(verdict("חלב 3%", "חלב טרי 1% 1 ליטר"), "reject");
+  assert.equal(verdict("אקונומיקה 4 ליטר", "אקונומיקה 750 מל", { baseSize: 750 }), "other_size");
+  assert.equal(verdict("חלב", "חלב מרוכז וממותק"), "reject");
+  assert.equal(verdict("חלב מרוכז", "חלב מרוכז 370 גרם", { baseKind: "weight", baseSize: 370 }), "ok");
+});
+
+test("a pack of two named by one chain does not double the others' carton", () => {
+  const db = initDb(":memory:");
+  const chains = ["shufersal", "tiv_taam", "rami_levy"];
+  for (const chain of chains) {
+    const two = chain === "rami_levy";
+    const item = { barcode: "7290110325619", name: two ? "מאגדת זוג משקה שקדים 2*1 ליטר" : "משקה שקדים 1 ל", price: 10, unitQty: "ליטר", quantity: 1 };
+    upsertChainPrices(db, { chain, storeId: "1", channel: "online", fileName: "t.xml", items: [item] });
+  }
+  const { perChain } = compareBasket(db, [{ query: "7290110325619" }]).items[0];
+  assert.equal(perChain.shufersal.baseSize, 1000);
+  assert.equal(perChain.tiv_taam.baseSize, 1000);
+  assert.equal(perChain.rami_levy.baseSize, 2000);
+});
+
+test("a live hit passes the same gate as a synced one", () => {
+  const db = initDb(":memory:");
+  const live = (query, name) => judgeLiveItem(db, query, { name, price: 5 }, "rami_levy").verdict;
+  assert.equal(live("חלב", "חלב מרוכז 370 גרם"), "reject");
+  assert.equal(live("מלפפון", "מלפפונים בחומץ 560 גרם"), "reject");
+});
+
+test("a cart takes a plain item before a flavoured one, and skips what is out of stock", () => {
+  const flavoured = { name: "משקה שקדים וניל", inStock: true };
+  const plain = { name: "משקה שקדים", inStock: "unknown" };
+  assert.equal(pickForCart("חלב שקדים", [flavoured, plain]), plain);
+  assert.equal(pickForCart("חלב שקדים", [flavoured, { ...plain, inStock: false }]), flavoured);
+});
+
+test("cheaper alternatives are the same food, and an offered item enters no total", () => {
+  const db = initDb(":memory:");
+  const items = [
+    { barcode: "7290000003001", name: "חלב טרי 3% 1 ליטר", price: 7, unitQty: "ליטר", quantity: 1 },
+    { barcode: "7290000003002", name: "חלב מרוכז 370 גרם", price: 2 },
+    { barcode: "7290000003003", name: "אקונומיקה 750 מל", price: 6 },
+  ];
+  upsertChainPrices(db, { chain: "shufersal", storeId: "1", channel: "online", fileName: "t.xml", items });
+  const found = JSON.stringify(findCheaperAlternatives(db, "חלב"));
+  assert.ok(!found.includes("7290000003002"), found);
+
+  const cmp = compareBasket(db, [{ query: "אקונומיקה 4 ליטר" }, { query: "3%" }, { query: "  " }]);
+  assert.equal(cmp.items[0].notPicked.shufersal.offered.barcode, "7290000003003");
+  assert.equal(cmp.items[1].notPicked.shufersal.code, "not_found");
+  assert.equal(cmp.items[2].notPicked.shufersal.code, "not_found");
+  assert.equal(cmp.chains[0].total, 0);
+  assert.equal(cmp.chains[0].matched, 0);
+});
