@@ -17,6 +17,7 @@ import {
   filterByKind,
   judgeLiveItem,
   pickForCart,
+  preferPlain,
   cartPool,
   whyNotPicked,
   verifyCandidatesStock,
@@ -329,7 +330,7 @@ async function mergeLiveRamiLevyIntoComparison(db, items, comparison, { store } 
           let passing = res.items;
           if (!isBarcode) {
             const judged = res.items.map((item) => ({ item, ...judgeLiveItem(db, q, item, "rami_levy") }));
-            passing = judged.filter((x) => x.verdict === "ok").map((x) => x.item);
+            passing = preferPlain(judged.filter((x) => x.verdict === "ok"), (x) => x.extra).map((x) => x.item);
             if (!passing.length) refused[idx] = judged;
           }
           liveHits[idx] = exactBc ?? pickForCart(q, passing) ?? null;

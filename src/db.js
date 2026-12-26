@@ -96,8 +96,20 @@ export function isRestrictedPromo(p) {
   return false;
 }
 
-export const normalizeText = (s) =>
-  String(s || "")
+/** Cached: a basket reads the same names for every item, search and check. */
+export function normalizeText(s) {
+  const text = String(s || "");
+  let out = normalized.get(text);
+  if (out === undefined) {
+    if (normalized.size >= 100000) normalized.clear();
+    normalized.set(text, (out = normalizeName(text)));
+  }
+  return out;
+}
+const normalized = new Map();
+
+const normalizeName = (text) =>
+  text
     .toLowerCase()
     .replace(/['`׳"״]+/g, "")
     .replace(/(?<!\d)\.(?!\d)/g, " ")
@@ -107,6 +119,9 @@ export const normalizeText = (s) =>
     .replace(/(\d)([\u0590-\u05ff])/g, "$1 $2")
     // Collapse Hebrew ktiv male double-yod in feminine/plural endings (שמינייה -> שמיניה, עגבנייה -> עגבניה)
     .replace(/יי([הת])(?=\s|$)/g, "י$1")
+    // "%3" and "3 אחוז" are "3%"
+    .replace(/(?<!\d\s*)%\s*(\d+(?:\.\d+)?)/g, "$1%")
+    .replace(/(\d+(?:\.\d+)?)\s*אחוז(?:ים)?(?=\s|$)/g, "$1%")
     // Normalize Hebrew spelling variants
     .replace(/(^|\s)לאבנה(?=\s|$)/g, "$1לבנה")
     // Normalize attached & standalone Hebrew weight/volume units
@@ -125,7 +140,7 @@ export const normalizeText = (s) =>
     .replace(/(^|\s)(?:בש זית|בשזית|בשמ זית|בשמזית)(?=\s|$)/g, "$1בשמן זית")
     .replace(/(^|\s)ז כתית(?=\s|$)/g, "$1זית כתית")
     // A short "בש." before any other oil word
-    .replace(/(^|\s)בש (?=(?:קנולה|סויה|חמניות|צמחי|תירס|כתית)(?=\s|$))/g, "$1בשמן ")
+    .replace(/(^|\s)בש (?=(?:קנולה|סויה|חמניות|חמניה|חמנית|צמחי|תירס|קוקוס|כתית)(?=\s|$))/g, "$1בשמן ")
     .trim();
 
 const STORE_NOISE_PHRASES = [
@@ -163,6 +178,7 @@ function hebrewStems(t) {
 }
 
 const TOKEN_SYNONYMS = {
+  תרסיס: ["ספריי"],
   l: ["גדול"],
   גדול: ["l"],
   m: ["בינוני"],
@@ -226,7 +242,8 @@ const ZERO_DIET_RE = /(?:^|\s)(?:זירו|zero|דיאט|diet|מקס|max|פרי|f
 
 export function extractQuerySize(rawQuery) {
   // Strip pasta/model/shape numbers (e.g. "מס' 7", "מספר 5", "מס 3", "#7") so they never multiply into baseSize
-  const raw = String(rawQuery || "").replace(/(?:מספר|מס'?|#)\s*\d+/g, " ");
+  // A fat percentage written "%3" is not a pack count ("חלב %3 1 ליטר").
+  const raw = String(rawQuery || "").replace(/(?:מספר|מס'?|#)\s*\d+/g, " ").replace(/(?<!\d\s*)%\s*\d+(?:\.\d+)?/g, " ");
   // 0. Egg cartons ("ביצים L 12", "ביצים אומגה3 12יחידות L") — NEVER match egg noodles ("אטריות ביצים") or parse "L" as liters!
   if (isActualEggCarton(raw)) {
     const cleanedEggs = raw.replace(/אומגה\s*3/g, " ");
@@ -371,7 +388,7 @@ const NOT_OIL = [
   "טונה", "סרדין", "סרדינים", "מקרל", "אנשובי", "לבנה", "לאבנה", "גבינה", "גבינת", "ממרח", "פסטו", "סלט", "חומוס",
   "עגבניות", "קרקר", "קרקרים", "פריכיות", "לחם", "ציפס", "חטיף", "סבון", "אלסבון", "פלמוליב", "שמפו", "קרם",
 ];
-const OIL_TYPES = { olive: ["זית"], canola: ["קנולה"], soy: ["סויה"], sunflower: ["חמניות"] };
+const OIL_TYPES = { olive: ["זית"], canola: ["קנולה"], soy: ["סויה"], sunflower: ["חמניות", "חמניה", "חמנית"], corn: ["תירס"], coconut: ["קוקוס"] };
 /** How a canned fish is packed. A shortened name may say "שמן זית" without "בשמן". */
 const PACKED_IN = {
   water: ["במים", "מים"],
@@ -591,6 +608,21 @@ function preferredKind(rank, items) {
 export function matchesKind(query, name) {
   const rank = kindRanker(query);
   return !rank || rank(name) !== null;
+}
+
+/** True when `name` states a kind, and it is not the one `query` asks for. A name that states none does not. */
+export function statesOtherKind(query, name) {
+  const q = kindText(query);
+  const n = kindText(name);
+  return KIND_FAMILIES.filter((f) => asksFor(f, q)).some((family) =>
+    family.facets.some((facet) => {
+      const wanted = statedKinds(family, facet, q);
+      const found = statedKinds(family, facet, n, { joined: family.isMilk });
+      if (!found || (!wanted && !facet.required)) return false;
+      // A mix of plant milks holds the one asked for.
+      return family.isMilk && wanted ? !wanted.split(",").every((k) => found.split(",").includes(k)) : found !== wanted;
+    }),
+  );
 }
 
 /** The items of the kind `query` names, the preferred ones first. */
@@ -1990,12 +2022,20 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
       cheapestPrice: Infinity,
       cheapestUnitPrice: Infinity,
     };
+    const packs = consensusPool.map((e) => extractQuerySize(e.r.name)).filter((s) => s?.explicitMultipack && s.perUnit > 0);
+    const near = (a, b) => Math.abs(a - b) <= b * 0.05;
     for (const { r, normUnit } of bucketEntries) {
       const rowIsWeighted = Boolean(r.is_weighted || consensus.inferredWeighted);
       // A chain's own clear size is never overridden by another chain's.
       const stated = rowIsWeighted ? null : extractQuerySize(r.name);
+      // "330 מל" at a chain whose quantity is that of the 6*330 another chain names is the size of one can.
+      const onePiece =
+        stated &&
+        !stated.isMultipack &&
+        near(normUnit.baseSize, consensus.baseSize) &&
+        packs.some((p) => p.kind === stated.kind && near(p.perUnit, stated.size) && near(p.size, consensus.baseSize));
       const ownSize =
-        stated && isMeasurableKind(stated.kind) && stated.size > 0 && Math.abs(stated.size - consensus.baseSize) > consensus.baseSize * 0.05
+        !onePiece && stated && isMeasurableKind(stated.kind) && stated.size > 0 && !near(stated.size, consensus.baseSize)
           ? { baseKind: stated.kind, baseSize: stated.size, isMultipack: Boolean(stated.isMultipack), sizeAssumed: false }
           : null;
       const canonicalUp = computeCanonicalUnitPrice(r.price, ownSize ?? consensus, rowIsWeighted, normUnit.unitPrice);
@@ -2475,6 +2515,12 @@ export function pickForCart(query, items = []) {
   return pool.find((x) => x.inStock === true) ?? pool[0];
 }
 
+/** The items that are not `isExtra`, or all of them when there is no other. */
+export function preferPlain(items, isExtra) {
+  const plain = items.filter((x) => !isExtra(x));
+  return plain.length ? plain : items;
+}
+
 /** Searches that find the noun however a chain writes it. */
 function nounTerms(noun) {
   if (noun === "תפוחי אדמה") return [noun, "תפוח אדמה"];
@@ -2620,9 +2666,14 @@ export function compareBasket(
     textCandidates = gated(textCandidates);
     genericAll = gated(genericAll);
     const okChains = (cand) => Object.keys(cand.prices).filter((c) => passes(cand, c)).length;
+    // A flavour or a special form that was let through goes after a plain product.
+    const isExtra = (cand, c) => !chainSpecificPlu && Boolean(gate.verdict(cand, c).extra);
+    const plainAt = (list, c) => preferPlain(list, (cand) => isExtra(cand, c));
 
     const kindRank = kindRanker(genericSource || effectiveQuery);
-    const bestKind = preferredKind(kindRank, candidates);
+    const bestKind = preferPlain(preferredKind(kindRank, candidates), (cand) =>
+      Object.keys(cand.prices).filter((c) => chains.includes(c) && passes(cand, c)).every((c) => isExtra(cand, c)),
+    );
     const topScore = bestKind[0]?.score ?? 0;
     const topTier = bestKind.filter((c) => c.score >= Math.max(10, topScore - 25));
     const hasWeightedTop = isPlainProduceQuery && candidates.some((c) => c.isWeighted && c.score >= topScore - 40);
@@ -2823,8 +2874,13 @@ export function compareBasket(
         }
       }
 
+      pool = plainAt(pool, c);
+
       let chosen = null;
-      const anchorHere = anchor?.prices?.[c] && passes(anchor, c) ? atChain(anchor, c) : null;
+      let anchorHere = anchor?.prices?.[c] && passes(anchor, c) ? atChain(anchor, c) : null;
+      if (anchorHere && !(isBarcodeReq && anchor.barcode === rawQuery) && isExtra(anchor, c) && pool.some((x) => !isExtra(x, c))) {
+        anchorHere = null;
+      }
 
       if (mode === "exact" && isBarcodeReq) {
         // Strict exact mode for barcode queries: never insert cross-barcode fallback substitutes
@@ -2861,7 +2917,7 @@ export function compareBasket(
           for (const x of recallCache.get(key)) found.set(x.barcode, x);
         }
         gate.load([...found.values()]);
-        const recalled = preferredKind(kindRank, here([...found.values()]).filter((x) => isCategoryCompatible(x, c) && sizeCompatible(x)));
+        const recalled = plainAt(preferredKind(kindRank, here([...found.values()]).filter((x) => isCategoryCompatible(x, c) && sizeCompatible(x))), c);
         const plain = recalled.filter((x) => !hasUnsolicitedSpecialty(x));
         const best = plain.length ? plain : recalled;
         if (best.length) {
@@ -3295,7 +3351,8 @@ export function findCheaperAlternatives(db, query, { chain, quantity = 1, includ
     if (reference.baseKind !== "unit" && cand.baseKind !== reference.baseKind) continue;
     for (const [c, pInfo] of Object.entries(cand.prices)) {
       if (chain && c !== chain) continue;
-      if (gate.verdict(cand, c).verdict !== "ok") continue;
+      const judged = gate.verdict(cand, c);
+      if (judged.verdict !== "ok" || (judged.extra && !gate.verdict(reference, refChain).extra)) continue;
       const calc = computeBestLineTotal(pInfo.price, quantity, pInfo.promos ?? [], { includeClub: includeClubPromos, includeCoupons });
       const candEffectiveUnitPrice = calcNormEffUnitPrice(calc.lineTotal, cand);
       const candEffUnit = cand.baseSize > 0 ? calc.lineTotal / (quantity * cand.baseSize) : candEffectiveUnitPrice;

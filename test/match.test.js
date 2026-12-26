@@ -35,6 +35,30 @@ test("a pack of two named by one chain does not double the others' carton", () =
   assert.equal(perChain.rami_levy.baseSize, 2000);
 });
 
+test("the name of one can is not the size of the pack the feed counts", () => {
+  const db = initDb(":memory:");
+  const names = { shufersal: "בירה 6*330 מל", tiv_taam: "בירה 330 מל", rami_levy: "בירה 330 מל" };
+  for (const [chain, name] of Object.entries(names)) {
+    const item = { barcode: "7290000004001", name, price: 40, unitQty: "מיליליטר", quantity: 1980 };
+    upsertChainPrices(db, { chain, storeId: "1", channel: "online", fileName: "t.xml", items: [item] });
+  }
+  const { perChain } = compareBasket(db, [{ query: "7290000004001" }]).items[0];
+  for (const chain of Object.keys(names)) assert.equal(perChain[chain].baseSize, 1980, chain);
+});
+
+test("the chain's own name may not state another kind than the one asked for", () => {
+  const db = initDb(":memory:");
+  const names = { shufersal: "שמן קנולה", rami_levy: "שמן זית" };
+  for (const [chain, name] of Object.entries(names)) {
+    upsertChainPrices(db, { chain, storeId: "1", channel: "online", fileName: "t.xml", items: [{ barcode: "7290000004002", name, price: 20 }] });
+  }
+  for (const mode of ["exact", "cheapest_alternative"]) {
+    const { perChain } = compareBasket(db, [{ query: "שמן זית" }], { mode }).items[0];
+    assert.equal(perChain.shufersal, null, mode);
+    assert.equal(perChain.rami_levy.barcode, "7290000004002", mode);
+  }
+});
+
 test("a live hit passes the same gate as a synced one", () => {
   const db = initDb(":memory:");
   const live = (query, name) => judgeLiveItem(db, query, { name, price: 5 }, "rami_levy").verdict;

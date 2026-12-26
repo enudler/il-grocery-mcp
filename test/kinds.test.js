@@ -391,15 +391,18 @@ test("shortened olive oil is read in tuna and oil, but tuna, soap and labane are
   for (const name of ["ק.נתחי טונה ש.זית צנצ160ג", "פלמוליב מוצק ש.זית", "לאבנה ש.זית וזעתר"]) gives(name, [name]);
 });
 
-test("sardines in olive oil: never vegetable oil, and an unnamed oil only after olive", () => {
+test("sardines in olive oil: never vegetable oil, and an unnamed oil is only offered", () => {
   neverGives("סרדינים בשמן זית", ["סרדין בשמן צמחי 90 ג", "סרדינים בשמן צמחי פו", "טונה בשמן זית", "סרדינים במים"]);
-  prefers("סרדינים בשמן זית", "סרדינים בשמן זית", "סרדין מרוקאי בשמן בד");
-  // One chain has olive oil and another does not say which oil: each still has its sardines.
+  // One chain has olive oil and another does not say which oil: those are offered there, not picked (MF-105).
   const db = dbWith({
     shufersal: [{ barcode: "7290000060001", name: "סרדינים בשמן זית", price: 12 }],
     rami_levy: [{ barcode: "7290000060002", name: "סרדין מרוקאי בשמן בד", price: 8 }],
   });
-  for (const mode of MODES) assert.equal(cell(db, { query: "סרדינים בשמן זית" }, mode, "rami_levy")?.barcode, "7290000060002", mode);
+  for (const mode of MODES) {
+    assert.equal(cell(db, { query: "סרדינים בשמן זית" }, mode, "rami_levy"), null, mode);
+    const [item] = compareBasket(db, [{ query: "סרדינים בשמן זית" }], { mode }).items;
+    assert.equal(item.notPicked.rami_levy.offered.barcode, "7290000060002", mode);
+  }
 });
 
 test("each chain's wording of a plant milk is found, beside other chains' fuller names", () => {

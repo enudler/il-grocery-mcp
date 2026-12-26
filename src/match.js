@@ -3,13 +3,14 @@
  * Search ranking finds and orders rows; `judge` says which of them may be picked.
  * The kind of product (olive oil is not canola) is db.js `matchesKind`, used here as is.
  */
-import { BRAND_WORDS, extractQuerySize, matchesKind, normalizeText } from "./db.js";
+import { BRAND_WORDS, extractQuerySize, matchesKind, normalizeText, statesOtherKind } from "./db.js";
 
 /** Phrases that mean the same thing. The first of a group stands for all of them, in queries and in names. */
 const SYNONYMS = [
   ["נוזל כלים", "סבון כלים", "נוזל לכלים", "סבון לכלים", "נוזל לניקוי כלים", "נוזל לשטיפת כלים"],
   ["תפוחי אדמה", "תפוח אדמה", "תפוא"],
   ["לתינוק", "לתינוקות", "תינוק", "תינוקות", "בייבי"],
+  ["תרסיס", "ספריי", "ספרי", "בתרסיס"],
 ];
 
 const canonCache = new Map();
@@ -21,6 +22,8 @@ export function canonText(text) {
   for (const [first, ...rest] of SYNONYMS) {
     for (const phrase of rest) out = out.replaceAll(` ${phrase} `, ` ${first} `);
   }
+  // French-style cucumbers are pickles, though the name never says so.
+  out = out.replace(/(מלפפו.* בסגנון צרפתי )/, "$1חמוצים ");
   if (canonCache.size >= 50000) canonCache.clear();
   canonCache.set(text, out.trim());
   return out.trim();
@@ -31,6 +34,16 @@ const unfinal = (w) => w.replace(/[ןםךףץ]/g, (c) => FINALS[c]);
 
 /** A word with its singular, plural and construct forms, final letters written as inner ones. */
 export function wordForms(word) {
+  let forms = formsCache.get(word);
+  if (!forms) {
+    if (formsCache.size >= 50000) formsCache.clear();
+    formsCache.set(word, (forms = buildForms(word)));
+  }
+  return forms;
+}
+
+const formsCache = new Map();
+function buildForms(word) {
   const w = unfinal(String(word));
   const out = new Set([w]);
   if (w.length < 3) return [...out];
@@ -47,10 +60,11 @@ export function wordForms(word) {
 }
 
 const words = (text) => unfinal(text).split(/[\s+&%]+/).filter(Boolean);
+const wordSet = (list) => new Set(list.map(unfinal));
 /** Index of the first name word that is a form of `word`, with or without a leading ו or ל. */
 function indexOfWord(nameWords, word) {
-  const forms = new Set(wordForms(word));
-  return nameWords.findIndex((n) => forms.has(n) || (/^[ול]/.test(n) && forms.has(n.slice(1))));
+  const forms = wordForms(word);
+  return nameWords.findIndex((n) => forms.includes(n) || (/^[ול]/.test(n) && forms.includes(n.slice(1))));
 }
 const has = (nameWords, word) => indexOfWord(nameWords, word) >= 0;
 const hasAny = (nameWords, list) => list.some((w) => has(nameWords, w));
@@ -63,7 +77,7 @@ const UNITS = new Set(["g", "ml", "l", "kg", "יח", "גליל", "גלילים",
 
 const BABY = "לתינוק";
 /** Words that change what the item is. Most other words only rank it. */
-const QUALIFIERS = ["טחון", "מריר", "זירו", "דיאט", BABY, "כלים", "טואלט", "נמס", "חמוץ"];
+const QUALIFIERS = ["טחון", "מריר", "זירו", "דיאט", BABY, "כלים", "טואלט", "נמס", "חמוץ", "תרסיס"];
 const SAME_QUALIFIER = { זירו: ["זירו", "דיאט", "zero", "diet"], דיאט: ["זירו", "דיאט", "zero", "diet"] };
 
 /** A head word before the noun names another food ("בורקס תפוחי אדמה"). */
@@ -71,7 +85,7 @@ const FOOD_HEADS = [
   "בורקס", "חטיף", "חטיפי", "ציפס", "מרק", "סלט", "רוטב", "קציצות", "משקה", "עוגה", "עוגת", "עוגיות", "פשטידה",
   "ממרח", "גלידה", "יוגורט", "מעדן", "קרקר", "פריכיות", "שוקולד", "סוכריות", "תבשיל", "קרם", "מילוי", "פיצה",
   "אטריות", "לחמניה", "מאפה", "ריבה", "ריבת", "מחית", "שניצל", "נקניק", "פסטרמה", "סבון", "שמפו", "שמן",
-  "גבינה", "גבינת", "לבנה", "טחינה", "זיתים", "טונה", "לחם", "פיתה", "חומוס", "חלב", "מקלות", "אבקת", "מלח",
+  "גבינה", "גבינת", "לבנה", "טחינה", "זיתים", "טונה", "לחם", "פיתה", "חומוס", "חלב", "מקלות", "מלח",
 ];
 const CHEESES = ["קוטג", "מוצרלה", "ריקוטה", "פטה", "בולגרית", "צפתית", "עמק", "פרמזנ"];
 /** Heads that do belong to a noun. */
@@ -86,11 +100,23 @@ const FRUIT = ["בננה", "תפוח", "לימון", "אבוקדו", "תפוז",
 const PRODUCE = [...VEGETABLES, ...FRUIT];
 /** Words a fresh fruit or vegetable may carry besides its own: colour, variety, packing. */
 const PRODUCE_EXTRAS = [
-  "אדום", "אדומה", "ירוק", "ירוקה", "צהוב", "צהובה", "לבן", "לבנה", "כתום", "סגול", "שרי", "תמר", "מגי", "בייבי", "לתינוק",
+  "מתוק", "מתוקה", "בודד", "בודדים", "אשכול", "כ", "בערך", "לערך", "לציפס", "לאפיה", "לאפייה", "לבישול", "לטיגון",
+  "לפירה", "לסלט", "לתנור", "אדום", "אדומה", "ירוק", "ירוקה", "צהוב", "צהובה", "לבן", "לבנה", "כתום", "סגול", "שרי", "תמר", "מגי", "בייבי", "לתינוק",
   "עץ", "אדמה", "יבש", "סמיט", "זהוב", "גרני", "פינק", "ליידי", "גאלה", "חממה", "שדה", "אשכולות", "ארוז", "ארוזה",
   "ארוזים", "טרי", "טריה", "טרייה", "טריים", "מובחר", "שטוף", "ללא", "חרצנים", "אורך", "קטן", "גדול", "ערבי",
   "ישראלי", "תוצרת", "הארץ", "במשקל", "מארז", "רשת", "שקית", "בשקית", "קג", "kg", "g", "יח", "ל", "ה",
 ];
+
+/** Foods also sold fresh: only for these does a name that does not say "frozen" leave a doubt. */
+const ALSO_FRESH = ["שניצל", "בשר", "עוף", "חזה", "פילה", "סלמון", "דג", "תירס", "אפונה", "שעועית", ...PRODUCE];
+
+/**
+ * Nouns that have an ordinary plain form. Only for these is a special form or a flavour another product;
+ * for any other noun it is accepted, after a plain one.
+ */
+const HAS_PLAIN = wordSet(["חלב", "שמן", "סוכר", "מיץ", "שוקולד", "במבה", "קמח", "מלח", "קולה", "מים"]);
+/** Fortification and packing: "בתוספת ויטמין D", "עם פקק" add no flavour. */
+const NOT_A_FLAVOUR = /^(?:ו?ויטמינ|סידנ|ברזל|אומגה|פקק|מכסה|ידית|משאבה|מתז)/;
 
 /** Flavours and additions a name may add to the plain product. */
 const ADDITIONS = [
@@ -101,7 +127,7 @@ const ADDITIONS = [
 const HOUSEHOLD = ["כלים", "מגבונים", "מגבון", "שמפו", "אקונומיקה", "כביסה", "שיניים", "טואלט", "חיתולים", "סבון"];
 
 /** A special form, taken only when it was asked for. */
-const SPECIAL = ["מרוכז", "מרוכזת", "ממותק", "ממותקת", "וממותק", "אבקת", "אבקה", "בטעם", "תרסיס", "בתרסיס"];
+const SPECIAL = ["מרוכז", "מרוכזת", "ממותק", "ממותקת", "וממותק", "אבקת", "אבקה", "בטעם", "תרסיס"];
 
 const FORMS = {
   frozen: ["קפוא", "קפואה", "קפואים", "קפואות"],
@@ -132,13 +158,17 @@ export function parseIntent(query) {
     .filter((t) => t.length >= 2 && !/\d/.test(t) && !UNITS.has(t) && !CONTAINERS.includes(t));
   const unbranded = content.filter((t) => !BRAND_WORDS.has(t));
   const synonym = SYNONYMS.slice(0, 2).map((g) => g[0]).find((p) => ` ${unbranded.join(" ")} `.startsWith(` ${p} `));
-  const noun = synonym ?? unbranded[0] ?? null;
+  // "תרסיס שמן זית" is an oil: the spray is how it comes.
+  const noun = synonym ?? unbranded.find((t) => t !== "תרסיס") ?? unbranded[0] ?? null;
   const all = words(text);
   const qualifiers = QUALIFIERS.filter((q) => q !== noun && has(all, q));
   if (noun === "מיץ" && unbranded[1]) qualifiers.push(unbranded[1]);
 
   const asked = formsIn(all)[0] ?? null;
-  const isProduce = Boolean(noun) && PRODUCE.some((p) => wordForms(p).includes(unfinal(noun)));
+  // "פלפל שחור" is a spice, not a vegetable.
+  const isSpice = noun === "פלפל" && ["שחור", "לבן", "טחון"].some((w) => has(all, w));
+  if (isSpice && has(all, "שחור")) qualifiers.push("שחור");
+  const isProduce = Boolean(noun) && !isSpice && PRODUCE.some((p) => wordForms(p).includes(unfinal(noun)));
   const isGroundMeat = noun === "בשר" && has(all, "טחון");
   const form = asked ?? (isProduce || isGroundMeat ? "fresh" : null);
 
@@ -153,7 +183,7 @@ export function parseIntent(query) {
   const size = extractQuerySize(query) ?? ordinary?.size ?? null;
   // "גבינת קוטג" is cottage: the basket must not block the word before a cheese's name.
   const headWords = noun && CHEESES.includes(unfinal(noun)) ? ["גבינה", "גבינת"] : [];
-  return { text, noun, headWords, qualifiers, phrases, fats: fatsIn(text), form, isProduce, size, ordinary, allowWords };
+  return { facts: new Map(), text, noun, headWords, qualifiers, phrases, fats: fatsIn(text), form, isProduce, size, ordinary, allowWords };
 }
 
 /** Why `name` cannot be the noun asked for, or null. */
@@ -171,6 +201,25 @@ function nounProblem(intent, name) {
 
 const reject = (reason) => ({ verdict: "reject", reason });
 
+/** What one name says, worked out once for each name a basket item sees. */
+function factsOf(intent, name) {
+  let facts = intent.facts.get(name);
+  if (facts) return facts;
+  const text = canonText(name);
+  const nameWords = words(text);
+  facts = {
+    text,
+    words: nameWords,
+    fats: fatsIn(text),
+    forms: formsIn(nameWords),
+    sameKind: matchesKind(intent.text, text),
+    otherKind: statesOtherKind(intent.text, text),
+    nounProblem: intent.noun ? nounProblem(intent, text) : null,
+  };
+  intent.facts.set(name, facts);
+  return facts;
+}
+
 /**
  * @param intent from parseIntent
  * @param product `ownName` is the name at the chain being judged, `names` every name of the barcode
@@ -178,27 +227,34 @@ const reject = (reason) => ({ verdict: "reject", reason });
  * @returns {{verdict: "ok"|"unconfirmed"|"other_size"|"reject", reason?: string}}
  */
 export function judge(intent, { ownName, names = [ownName], weighted = false, baseKind, baseSize, sizeAssumed, plantMilk = false }) {
-  const own = canonText(ownName);
-  const all = [...new Set([own, ...names.map(canonText)])];
-  const ownWords = words(own);
-  const allWords = all.map(words);
+  const ownFacts = factsOf(intent, ownName);
+  const { text: own, words: ownWords } = ownFacts;
+  const facts = [ownFacts, ...names.map((n) => factsOf(intent, n))];
+  const all = facts.map((f) => f.text);
+  const allWords = facts.map((f) => f.words);
   const asked = words(intent.text);
   const askedFor = (w) => has(asked, w);
   const unconfirmed = [];
+  // Accepted, but a plain product goes first.
+  let extra = false;
 
   // The kind of product (MF-97). The chain's own name must not state another kind, whatever others say.
-  if (!matchesKind(intent.text, own) && !all.some((n) => n !== own && matchesKind(intent.text, n))) return reject("Another kind of product.");
-  if (statesOtherPacking(intent.text, own)) return reject("The name says another kind of oil.");
+  if (ownFacts.otherKind || !facts.some((f) => f.sameKind)) return reject("Another kind of product.");
+  const packing = packingProblem(intent.text, own, all);
+  if (packing === "other") return reject("The name says another kind of oil.");
+  if (packing === "unnamed") unconfirmed.push("No name of this product says which oil it is.");
 
   if (intent.noun && !plantMilk) {
-    const problems = all.map((n) => nounProblem(intent, n));
+    const problems = facts.map((f) => f.nounProblem);
     const ownProblem = problems[0];
     if (ownProblem && (ownProblem !== "absent" || problems.every(Boolean))) return reject(`Not ${intent.noun}.`);
   }
 
   if (/פדיאשור|פדיאסור/.test(own) && /סימילאק|מטרנה|נוטרילונ?|תמל/.test(intent.text)) return reject("A drink for older children, not baby formula.");
+  const hasPlain = Boolean(intent.noun) && HAS_PLAIN.has(unfinal(intent.noun));
   const special = SPECIAL.find((w) => ownWords.includes(unfinal(w)) && !askedFor(w));
-  if (special) return reject(`A special form (${special}) that was not asked for.`);
+  if (special && hasPlain) return reject(`A special form (${special}) that was not asked for.`);
+  if (special) extra = true;
   const notOrdinary = intent.ordinary?.not?.find((w) => ownWords.includes(unfinal(w)));
   if (notOrdinary) return reject(`Not the ordinary ${intent.noun} (${notOrdinary}).`);
 
@@ -216,8 +272,8 @@ export function judge(intent, { ownName, names = [ownName], weighted = false, ba
   }
 
   if (intent.fats.length) {
-    const stated = all.flatMap(fatsIn);
-    const ownFats = fatsIn(own);
+    const stated = facts.flatMap((f) => f.fats);
+    const ownFats = ownFacts.fats;
     const wanted = (f) => intent.fats.includes(f);
     if ((ownFats.length && !ownFats.some(wanted)) || (stated.length && !stated.some(wanted))) return reject("Another fat percentage.");
     if (!stated.length) unconfirmed.push(`No name of this product says ${intent.fats[0]}% fat.`);
@@ -225,12 +281,16 @@ export function judge(intent, { ownName, names = [ownName], weighted = false, ba
   }
 
   // A form any chain states counts: one name may leave out "קפוא".
-  const stated = formsIn(allWords.flat());
+  const stated = [...new Set(facts.flatMap((f) => f.forms))];
   if (intent.form === "fresh" && stated.length) return reject("Not fresh.");
   if (intent.form && intent.form !== "fresh") {
-    const otherForm = stated.some((f) => f !== intent.form && !asked.some((w) => FORMS[f].map(unfinal).includes(w)));
-    if (otherForm || (intent.form === "frozen" && ownWords.includes(unfinal("טרי")))) return reject("Another form of this food.");
-    if (!allWords.some((w) => formsIn(w).includes(intent.form))) unconfirmed.push("No name says it comes in the form asked for.");
+    // Pickles come in cans too.
+    const fits = (f) => f === intent.form || (f === "canned" && intent.form === "pickled") || asked.some((w) => FORMS[f].map(unfinal).includes(w));
+    if (!stated.every(fits) || (intent.form === "frozen" && ownWords.includes(unfinal("טרי")))) return reject("Another form of this food.");
+    if (!stated.includes(intent.form)) {
+      if (intent.form === "frozen" && !weighted && !ALSO_FRESH.some((w) => askedFor(w))) extra = true;
+      else unconfirmed.push("No name says it comes in the form asked for.");
+    }
   }
 
   // Flavours and mixes of a plant milk are the kind check's to order, plain ones first.
@@ -238,16 +298,19 @@ export function judge(intent, { ownName, names = [ownName], weighted = false, ba
     // "תפוחי אדמה" are potatoes, not apple.
     const rest = words(own.replace(/(?:^| )תפוחי? אדמה/g, " "));
     const added = ADDITIONS.find((w) => has(rest, w) && !askedFor(w));
-    if (added) return reject(`Adds ${added}, which was not asked for.`);
     const withAt = ownWords.findIndex((w) => w === "עמ" || w === "בתוספת");
+    const next = ownWords[withAt + 1];
     // A seasoning is a blend by nature ("תבלין זעתר עם שומשום").
-    if (withAt >= 0 && !/^(?:תבלין|תערובת)/.test(own) && ownWords[withAt + 1] && !has(asked, ownWords[withAt + 1])) return reject("Has an addition that was not asked for.");
+    const withMore = withAt >= 0 && next && !NOT_A_FLAVOUR.test(next) && !has(asked, next) && !/^(?:תבלין|תערובת)/.test(own);
+    if (added && hasPlain) return reject(`Adds ${added}, which was not asked for.`);
+    if (withMore && hasPlain) return reject("Has an addition that was not asked for.");
+    if (added || withMore) extra = true;
   }
 
   if (intent.isProduce && intent.form === "fresh" && !weighted) {
-    const allowed = [...PRODUCE_EXTRAS, ...words(intent.text)];
-    const extra = ownWords.find((w) => !/\d/.test(w) && !has(allowed, w) && indexOfWord([w], intent.noun) < 0);
-    if (extra) unconfirmed.push(`The name says more than fresh ${intent.noun} (${extra}).`);
+    const allowed = [...PRODUCE_EXTRAS.map(unfinal), ...asked];
+    const more = ownWords.find((w) => !/\d/.test(w) && !has(allowed, w) && indexOfWord([w], intent.noun) < 0);
+    if (more) unconfirmed.push(`The name says more than fresh ${intent.noun} (${more}).`);
   }
 
   const size = intent.size;
@@ -270,13 +333,23 @@ export function judge(intent, { ownName, names = [ownName], weighted = false, ba
 
   if (unconfirmed.length) return { verdict: "unconfirmed", reason: unconfirmed[0] };
   if (offSize) return { verdict: "other_size", reason: "Only a pack of a far-off size was found." };
-  return { verdict: "ok" };
+  return extra ? { verdict: "ok", extra } : { verdict: "ok" };
 }
 
-/** "סרדינים בשמן זית" is never fish in another oil, even when the barcode's other names call it olive. */
-function statesOtherPacking(query, name) {
-  const oil = /(?:^| )בשמן (זית|קנולה|סויה|חמניות|צמחי)(?: |$)/;
-  const wanted = query.match(oil)?.[1];
-  const found = name.match(oil)?.[1];
-  return Boolean(wanted && found && wanted !== found);
+const OILS = ["זית", "זיתימ", "כתית", "קנולה", "לפתית", "סויה", "חמניות", "חמניה", "חמנית", "צמחי", "תירס", "קוקוס", "אבוקדו", "שקדימ", "דקלימ"];
+const OLIVE = ["זית", "זיתימ", "כתית"];
+
+/**
+ * "סרדינים בשמן זית" is never fish in another oil, even when the barcode's other names call it olive.
+ * "other": the name states another oil. "unnamed": no name says which oil.
+ */
+function packingProblem(query, name, names) {
+  const oilIn = (text) => text.match(/(?:^| )בשמן(?: (\S+))?/);
+  const wanted = unfinal(oilIn(query)?.[1] ?? "");
+  const found = oilIn(name);
+  if (!OILS.includes(wanted) || !found) return null;
+  const same = (oil) => oil === wanted || (OLIVE.includes(oil) && OLIVE.includes(wanted));
+  const oil = unfinal(found[1] ?? "");
+  if (OILS.includes(oil)) return same(oil) ? null : "other";
+  return names.some((n) => same(unfinal(oilIn(n)?.[1] ?? ""))) ? null : "unnamed";
 }
