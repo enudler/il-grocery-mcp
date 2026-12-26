@@ -286,6 +286,14 @@ function parseDateTime(raw) {
   return dmy ? { date: `${dmy[3]}-${dmy[2]}-${dmy[1]}`, time: "" } : null;
 }
 
+/** The `YYYY-MM-DD` after this one; "" when the date does not exist. */
+function nextDay(date) {
+  const d = new Date(`${date}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return "";
+  d.setUTCDate(d.getUTCDate() + 1);
+  return d.toISOString().slice(0, 10);
+}
+
 /** Feed days are 1 (Sunday) to 7 (Saturday); stored as 0-6. Null when unrecognised. */
 function parseDays(raw) {
   if (!raw) return "";
@@ -319,14 +327,18 @@ export function parsePromoXml(xml, now = new Date()) {
     const startRaw = tagVal(headerBlock, "PromotionStartDateTime") || tagVal(headerBlock, "PromotionStartDate");
     const startHour = parseHour(tagVal(headerBlock, "PromotionStartHour"));
     const endHour = parseHour(tagVal(headerBlock, "PromotionEndHour"));
-    const end = parseDateTime(endDate);
-    if (end && !end.time && endHour) endDate = `${end.date}T${endHour}`;
     const start = parseDateTime(startRaw);
     if (startRaw && !start) warnOnce("start date", startRaw);
     const startAt = start ? `${start.date}T${startHour || start.time || "00:00:00"}` : "";
     const rawDays = tagVal(headerBlock, "PromotionDays");
     const days = parseDays(rawDays);
     if (days === null) warnOnce("days", rawDays);
+    const end = parseDateTime(endDate);
+    if (end && !end.time && endHour) {
+      // A weekday window that crosses midnight stays open into the day after the end date.
+      const crossesMidnight = days && startHour && startHour > endHour;
+      endDate = `${(crossesMidnight && nextDay(end.date)) || end.date}T${endHour}`;
+    }
     // With weekdays, the hours are a window repeated on each of them (see test/fixtures/promos/README.md).
     const dayHours = days && (startHour || endHour) ? `${startHour || "00:00:00"}-${endHour || "23:59:59"}` : "";
     if (isPromoExpired(endDate, now)) continue;
