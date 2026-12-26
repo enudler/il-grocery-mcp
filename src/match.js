@@ -9,6 +9,7 @@ import { BRAND_WORDS, extractQuerySize, matchesKind, normalizeText, statesOtherK
 const SYNONYMS = [
   ["נוזל כלים", "סבון כלים", "נוזל לכלים", "סבון לכלים", "נוזל לניקוי כלים", "נוזל לשטיפת כלים"],
   ["תפוחי אדמה", "תפוח אדמה", "תפוא"],
+  ["נייר כסף", "רדיד אלומיניום", "נייר אלומיניום"],
   ["לתינוק", "לתינוקות", "תינוק", "תינוקות", "בייבי"],
   ["תרסיס", "ספריי", "ספרי", "בתרסיס"],
 ];
@@ -75,9 +76,22 @@ const CONTAINERS = [
 ];
 const UNITS = new Set(["g", "ml", "l", "kg", "יח", "גליל", "גלילים", "x"]);
 
+/** A colour, an animal or a container the query states must be in the name. Written with inner final letters. */
+const COLOURS = ["אדומ", "ירוק", "צהוב", "לבנ", "שחור", "כתומ", "חומ", "סגול", "ורוד"];
+const COLOUR_RE = new RegExp(`^ו?(${COLOURS.join("|")})(?:ה|ימ|ות)?$`);
+/** Colours that are one thing for this noun: orange lentils are sold as red, a purple onion as red. */
+const SAME_COLOUR = { עדשימ: ["אדומ", "כתומ"], בצל: ["אדומ", "סגול"], כרוב: ["אדומ", "סגול"] };
+/** White is the plain one of these, so a name need not say it. */
+const WHITE_IS_PLAIN = wordSet(["קמח", "סוכר", "אורז", "מלח"]);
+const coloursIn = (nameWords) => nameWords.flatMap((w) => w.match(COLOUR_RE)?.[1] ?? []);
+const ANIMALS = ["חתול", "כלב", "תוכי", "ארנב", "אוגר", "ציפור"];
+const CONTAINER_KINDS = ["פחית", "בקבוק", "צנצנת", "קרטון", "שקית"];
+/** These say nothing alone ("נייר", "דייסה"): every other word of the query says what they are. */
+const EMPTY_HEADS = wordSet(["נייר", "דייסה", "דייסת"]);
+
 const BABY = "לתינוק";
 /** Words that change what the item is. Most other words only rank it. */
-const QUALIFIERS = ["טחון", "מריר", "זירו", "דיאט", BABY, "כלים", "טואלט", "נמס", "חמוץ", "תרסיס"];
+const QUALIFIERS = ["טחון", "מריר", "זירו", "דיאט", BABY, "כלים", "טואלט", "נמס", "חמוץ", "מוצק", "נוזלי"];
 const SAME_QUALIFIER = { זירו: ["זירו", "דיאט", "zero", "diet"], דיאט: ["זירו", "דיאט", "zero", "diet"] };
 
 /** A head word before the noun names another food ("בורקס תפוחי אדמה"). */
@@ -85,7 +99,7 @@ const FOOD_HEADS = [
   "בורקס", "חטיף", "חטיפי", "ציפס", "מרק", "סלט", "רוטב", "קציצות", "משקה", "עוגה", "עוגת", "עוגיות", "פשטידה",
   "ממרח", "גלידה", "יוגורט", "מעדן", "קרקר", "פריכיות", "שוקולד", "סוכריות", "תבשיל", "קרם", "מילוי", "פיצה",
   "אטריות", "לחמניה", "מאפה", "ריבה", "ריבת", "מחית", "שניצל", "נקניק", "פסטרמה", "סבון", "שמפו", "שמן",
-  "גבינה", "גבינת", "לבנה", "טחינה", "זיתים", "טונה", "לחם", "פיתה", "חומוס", "חלב", "מקלות", "מלח",
+  "גבינה", "גבינת", "לבנה", "טחינה", "זיתים", "טונה", "לחם", "פיתה", "חומוס", "חלב", "מקלות", "מלח", "לזניה", "טבורוג",
 ];
 const CHEESES = ["קוטג", "מוצרלה", "ריקוטה", "פטה", "בולגרית", "צפתית", "עמק", "פרמזנ"];
 /** Heads that do belong to a noun. */
@@ -104,19 +118,34 @@ const PRODUCE_EXTRAS = [
   "לפירה", "לסלט", "לתנור", "אדום", "אדומה", "ירוק", "ירוקה", "צהוב", "צהובה", "לבן", "לבנה", "כתום", "סגול", "שרי", "תמר", "מגי", "בייבי", "לתינוק",
   "עץ", "אדמה", "יבש", "סמיט", "זהוב", "גרני", "פינק", "ליידי", "גאלה", "חממה", "שדה", "אשכולות", "ארוז", "ארוזה",
   "ארוזים", "טרי", "טריה", "טרייה", "טריים", "מובחר", "שטוף", "ללא", "חרצנים", "אורך", "קטן", "גדול", "ערבי",
-  "ישראלי", "תוצרת", "הארץ", "במשקל", "מארז", "רשת", "שקית", "בשקית", "קג", "kg", "g", "יח", "ל", "ה",
+  "ישראלי", "תוצרת", "הארץ", "מיני", "לבבות", "במשקל", "מארז", "רשת", "שקית", "בשקית", "קג", "kg", "g", "יח", "ל", "ה",
 ];
 
-/** Foods also sold fresh: only for these does a name that does not say "frozen" leave a doubt. */
-const ALSO_FRESH = ["שניצל", "בשר", "עוף", "חזה", "פילה", "סלמון", "דג", "תירס", "אפונה", "שעועית", ...PRODUCE];
+/** Sold only frozen: the name need not say so. */
+const FROZEN_ONLY = ["פיצה", "גלידה", "שלגון", "ארטיק", "קרטיב", "סורבה", "מלאווח", "מלוואח", "גחנון", "קרח", "בורקס"];
+/** A fresh fruit or vegetable that was cooked or prepared. */
+const PREPARED = wordSet([
+  "ממולא", "ממולאים", "ממולאות", "בשמן", "צלוי", "צלויים", "קלוי", "קלויים", "מטוגן", "מבושל", "אפוי", "ציפס", "ברוטב",
+  "מתובל", "כתוש", "מעושן", "משומר", "ממרח", "סלט", "מרק", "מחית", "בסוכר", "מסוכר", "שוקולד",
+]);
 
 /**
  * Nouns that have an ordinary plain form. Only for these is a special form or a flavour another product;
  * for any other noun it is accepted, after a plain one.
  */
 const HAS_PLAIN = wordSet(["חלב", "שמן", "סוכר", "מיץ", "שוקולד", "במבה", "קמח", "מלח", "קולה", "מים"]);
+/** Coated, these are sweets; so is anything with a plain form. */
+const PLAIN_UNCOATED = wordSet(["שקדים", "אגוזים", "בוטנים", "צימוקים", "פיסטוק"]);
+const COATING = wordSet(["בציפוי", "מצופה", "מצופים", "מצופות"]);
+/** Drinks whose sugar-free kind is another choice. */
+const HAS_DIET = wordSet(["קולה", "ספרייט", "פאנטה"]);
+const DIET = ["זירו", "דיאט", "zero", "diet", "מקס"];
+/** A brand alone ("נוטלה") means its spread or snack, not another food made with it. */
+const DERIVED = ["ביסקוויט", "ביסקויט", "וופל", "ופל", "עוגיות", "קרואסון", "גלידה", "ארטיק"];
+/** Another food whenever the query does not say it: grape juice is no wine, a toilet block no soap. */
+const NEVER_UNASKED = { יינ: ["תירוש"], סבונ: ["אסלה"] };
 /** Fortification and packing: "בתוספת ויטמין D", "עם פקק" add no flavour. */
-const NOT_A_FLAVOUR = /^(?:ו?ויטמינ|סידנ|ברזל|אומגה|פקק|מכסה|ידית|משאבה|מתז)/;
+const NOT_A_FLAVOUR = /^(?:ו?ויטמינ|סידנ|ברזל|אומגה|יוד|מינרל|פקק|פיה|מכסה|ידית|משאבה|מתז|\d)/;
 
 /** Flavours and additions a name may add to the plain product. */
 const ADDITIONS = [
@@ -126,8 +155,11 @@ const ADDITIONS = [
 /** Not food: a scent in the name is no other product. */
 const HOUSEHOLD = ["כלים", "מגבונים", "מגבון", "שמפו", "אקונומיקה", "כביסה", "שיניים", "טואלט", "חיתולים", "סבון"];
 
-/** A special form, taken only when it was asked for. */
-const SPECIAL = ["מרוכז", "מרוכזת", "ממותק", "ממותקת", "וממותק", "אבקת", "אבקה", "בטעם", "תרסיס"];
+/** Special forms: taken only when asked for, and required when asked for. */
+const SPECIAL_FORMS = [["מרוכז", "מרוכזת"], ["ממותק", "ממותקת", "וממותק"], ["אבקת", "אבקה"], ["תרסיס"]].map((g) => g.map(unfinal));
+const SPECIAL = [...SPECIAL_FORMS.flat(), unfinal("בטעם")];
+/** The words of a name or query that say something it is: "לא ממותק" does not say sweetened. */
+const affirmed = (list) => list.filter((w, i) => list[i - 1] !== "לא");
 
 const FORMS = {
   frozen: ["קפוא", "קפואה", "קפואים", "קפואות"],
@@ -157,10 +189,18 @@ export function parseIntent(query) {
     .split(/[\s*+&]+/)
     .filter((t) => t.length >= 2 && !/\d/.test(t) && !UNITS.has(t) && !CONTAINERS.includes(t));
   const unbranded = content.filter((t) => !BRAND_WORDS.has(t));
-  const synonym = SYNONYMS.slice(0, 2).map((g) => g[0]).find((p) => ` ${unbranded.join(" ")} `.startsWith(` ${p} `));
+  const synonym = SYNONYMS.slice(0, 3).map((g) => g[0]).find((p) => ` ${unbranded.join(" ")} `.startsWith(` ${p} `));
   // "תרסיס שמן זית" is an oil: the spray is how it comes.
   const noun = synonym ?? unbranded.find((t) => t !== "תרסיס") ?? unbranded[0] ?? null;
   const all = words(text);
+  const nounWords = noun ? words(noun) : [];
+  const others = affirmed(all).filter((w) => !nounWords.includes(w));
+  const colours = coloursIn(others);
+  const animals = ANIMALS.filter((a) => has(all, a));
+  const containers = CONTAINER_KINDS.filter((k) => has(others, k));
+  const specials = SPECIAL_FORMS.filter((g) => g.some((w) => affirmed(all).includes(w)));
+  // The paper's kind is the next word ("נייר אפייה"); a brand may follow it.
+  const required = noun && EMPTY_HEADS.has(unfinal(noun)) ? unbranded.slice(1, noun === "נייר" ? 2 : undefined) : [];
   const qualifiers = QUALIFIERS.filter((q) => q !== noun && has(all, q));
   if (noun === "מיץ" && unbranded[1]) qualifiers.push(unbranded[1]);
 
@@ -183,7 +223,8 @@ export function parseIntent(query) {
   const size = extractQuerySize(query) ?? ordinary?.size ?? null;
   // "גבינת קוטג" is cottage: the basket must not block the word before a cheese's name.
   const headWords = noun && CHEESES.includes(unfinal(noun)) ? ["גבינה", "גבינת"] : [];
-  return { facts: new Map(), text, noun, headWords, qualifiers, phrases, fats: fatsIn(text), form, isProduce, size, ordinary, allowWords };
+  const brandOnly = !noun && content.length > 0;
+  return { facts: new Map(), text, noun, brandOnly, colours, animals, containers, specials, required, headWords, qualifiers, phrases, fats: fatsIn(text), form, isProduce, size, ordinary, allowWords };
 }
 
 /** Why `name` cannot be the noun asked for, or null. */
@@ -244,6 +285,16 @@ export function judge(intent, { ownName, names = [ownName], weighted = false, ba
   if (packing === "other") return reject("The name says another kind of oil.");
   if (packing === "unnamed") unconfirmed.push("No name of this product says which oil it is.");
 
+  if (plantMilk && hasAny(ownWords, ["מעד", "מעדן"].filter((w) => !askedFor(w)))) return reject("A dessert, not a drink.");
+  const animal = intent.animals.find((a) => !allWords.some((w) => has(w, a)));
+  if (animal) return reject(`Not for a ${animal}.`);
+  const missing = intent.required.find((w) => !allWords.some((name) => has(name, w)));
+  if (missing) return reject(`Does not say ${missing}.`);
+  // "שמנת" is not cream cheese because another chain's name of the barcode says so.
+  if (/^גבינ/.test(intent.noun ?? "") && indexOfWord(ownWords, intent.noun) < 0 && asked.slice(1).includes(ownWords[0])) {
+    return reject(`Not ${intent.noun}.`);
+  }
+
   if (intent.noun && !plantMilk) {
     const problems = facts.map((f) => f.nounProblem);
     const ownProblem = problems[0];
@@ -251,12 +302,46 @@ export function judge(intent, { ownName, names = [ownName], weighted = false, ba
   }
 
   if (/פדיאשור|פדיאסור/.test(own) && /סימילאק|מטרנה|נוטרילונ?|תמל/.test(intent.text)) return reject("A drink for older children, not baby formula.");
-  const hasPlain = Boolean(intent.noun) && HAS_PLAIN.has(unfinal(intent.noun));
-  const special = SPECIAL.find((w) => ownWords.includes(unfinal(w)) && !askedFor(w));
+  const noun = unfinal(intent.noun ?? "");
+  const hasPlain = HAS_PLAIN.has(noun);
+  const said = affirmed(ownWords);
+  // Sweetened condensed milk is condensed milk: a companion of the form asked for is no other product.
+  const special = !intent.specials.length && SPECIAL.find((w) => said.includes(w) && !askedFor(w));
   if (special && hasPlain) return reject(`A special form (${special}) that was not asked for.`);
   if (special) extra = true;
-  const notOrdinary = intent.ordinary?.not?.find((w) => ownWords.includes(unfinal(w)));
+  for (const group of intent.specials) {
+    if (allWords.some((name) => affirmed(name).some((w) => group.includes(w)))) continue;
+    if (hasPlain) return reject(`Not the form asked for (${group[0]}).`);
+    unconfirmed.push(`No name of this product says ${group[0]}.`);
+  }
+  const notOrdinary = [...(intent.ordinary?.not ?? []), ...(NEVER_UNASKED[noun] ?? []).filter((w) => !askedFor(w))].find((w) =>
+    ownWords.includes(unfinal(w)),
+  );
   if (notOrdinary) return reject(`Not the ordinary ${intent.noun} (${notOrdinary}).`);
+
+  if (intent.colours.length) {
+    const same = SAME_COLOUR[noun] ?? [];
+    const wanted = (c) => intent.colours.some((x) => x === c || (same.includes(x) && same.includes(c)));
+    const ownColours = coloursIn(ownWords);
+    const stated = allWords.flatMap(coloursIn);
+    if ((ownColours.length || stated.length) && !(ownColours.length ? ownColours : stated).some(wanted)) return reject("Another colour.");
+    const plainWhite = WHITE_IS_PLAIN.has(noun) && intent.colours.every((c) => c === "לבנ");
+    if (!stated.length && !plainWhite) unconfirmed.push("No name of this product says the colour asked for.");
+  }
+  for (const kind of intent.containers) {
+    // "בבקבוק" says a bottle too.
+    if (!allWords.some((name) => has(name, kind) || has(name.map((w) => w.replace(/^ב(?=..)/, "")), kind))) unconfirmed.push(`No name of this product says ${kind}.`);
+  }
+  if (HAS_DIET.has(noun) && !DIET.some(askedFor) && DIET.some((w) => ownWords.includes(unfinal(w)))) {
+    unconfirmed.push("A diet drink, which was not asked for.");
+  }
+  if (intent.brandOnly) {
+    const derived = DERIVED.find((w) => has(ownWords, w) && !askedFor(w));
+    if (derived) unconfirmed.push(`Another food made with what was asked for (${derived}).`);
+  }
+  const coating = ownWords.find((w) => COATING.has(w) && !askedFor(w));
+  if (coating && (hasPlain || PLAIN_UNCOATED.has(noun))) return reject("Coated, which was not asked for.");
+  if (coating) extra = true;
 
   for (const q of intent.qualifiers) {
     if (q === "טחון" && /לא (?:ניתן )?לטחינה/.test(own)) return reject("The name says it cannot be ground.");
@@ -288,7 +373,7 @@ export function judge(intent, { ownName, names = [ownName], weighted = false, ba
     const fits = (f) => f === intent.form || (f === "canned" && intent.form === "pickled") || asked.some((w) => FORMS[f].map(unfinal).includes(w));
     if (!stated.every(fits) || (intent.form === "frozen" && ownWords.includes(unfinal("טרי")))) return reject("Another form of this food.");
     if (!stated.includes(intent.form)) {
-      if (intent.form === "frozen" && !weighted && !ALSO_FRESH.some((w) => askedFor(w))) extra = true;
+      if (intent.form === "frozen" && !weighted && FROZEN_ONLY.some((w) => askedFor(w))) extra = true;
       else unconfirmed.push("No name says it comes in the form asked for.");
     }
   }
@@ -299,6 +384,7 @@ export function judge(intent, { ownName, names = [ownName], weighted = false, ba
     const rest = words(own.replace(/(?:^| )תפוחי? אדמה/g, " "));
     const added = ADDITIONS.find((w) => has(rest, w) && !askedFor(w));
     const withAt = ownWords.findIndex((w) => w === "עמ" || w === "בתוספת");
+    // "עם 3% שומן" states the fat, and iodine or a spout adds no flavour.
     const next = ownWords[withAt + 1];
     // A seasoning is a blend by nature ("תבלין זעתר עם שומשום").
     const withMore = withAt >= 0 && next && !NOT_A_FLAVOUR.test(next) && !has(asked, next) && !/^(?:תבלין|תערובת)/.test(own);
@@ -307,10 +393,15 @@ export function judge(intent, { ownName, names = [ownName], weighted = false, ba
     if (added || withMore) extra = true;
   }
 
+  // Fresh produce: the name starts with it, and what follows is a variety unless it says it was prepared.
   if (intent.isProduce && intent.form === "fresh" && !weighted) {
-    const allowed = [...PRODUCE_EXTRAS.map(unfinal), ...asked];
-    const more = ownWords.find((w) => !/\d/.test(w) && !has(allowed, w) && indexOfWord([w], intent.noun) < 0);
-    if (more) unconfirmed.push(`The name says more than fresh ${intent.noun} (${more}).`);
+    const allowed = [...PRODUCE_EXTRAS, ...CONTAINERS, ...asked];
+    const nounAt = indexOfWord(ownWords, words(intent.noun)[0]);
+    const unknown = (w) => !/\d/.test(w) && !has(allowed, w) && !BRAND_WORDS.has(w) && !COLOUR_RE.test(w) && indexOfWord([w], intent.noun) < 0;
+    const head = ownWords.slice(0, Math.max(nounAt, 0)).find(unknown);
+    const prepared = ownWords.find((w) => PREPARED.has(w) && !askedFor(w));
+    if (head || prepared) unconfirmed.push(`The name says more than fresh ${intent.noun} (${head ?? prepared}).`);
+    else if (ownWords.some(unknown)) extra = true;
   }
 
   const size = intent.size;

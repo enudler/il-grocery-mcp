@@ -46,6 +46,33 @@ test("the name of one can is not the size of the pack the feed counts", () => {
   for (const chain of Object.keys(names)) assert.equal(perChain[chain].baseSize, 1980, chain);
 });
 
+test("one can's name keeps the pack total when the chain's row has no quantity", () => {
+  const db = initDb(":memory:");
+  const rows = { shufersal: ["בירה 6*330 מל", 1980, "מיליליטר"], rami_levy: ["בירה 330 מל", 0, ""], victory: ["בירה 330 מל", 1, "יחידה"] };
+  for (const [chain, [name, quantity, unitQty]] of Object.entries(rows)) {
+    const item = { barcode: "7290000004002", name, price: 40, unitQty, quantity };
+    upsertChainPrices(db, { chain, storeId: "1", channel: "online", fileName: "t.xml", items: [item] });
+  }
+  for (const query of ["7290000004002", "בירה 6*330 מל"]) {
+    for (const mode of ["exact", "cheapest_alternative"]) {
+      const { perChain } = compareBasket(db, [{ query }], { mode }).items[0];
+      for (const chain of Object.keys(rows)) assert.equal(perChain[chain]?.baseSize, 1980, `${query} ${mode} ${chain}`);
+    }
+  }
+});
+
+test("another chain's \"גבינת שמנת\" does not make this chain's cream a cheese", () => {
+  const names = ["שמנת 225 גרם", "גבינת שמנת 225 גרם"];
+  assert.equal(verdict("גבינת שמנת", names[0], { names }), "reject");
+  assert.equal(verdict("גבינת שמנת", names[1], { names }), "ok");
+});
+
+test("a food named first is another food than one named later", () => {
+  assert.equal(verdict("תירס שימורים", "לזניה אורז תירס אורגני"), "reject");
+  assert.equal(verdict("צימוקים", "טבורוג צימוקים 9%"), "reject");
+  assert.equal(verdict("גבינת שמנת", "שמנת 225 גרם"), "reject");
+});
+
 test("the chain's own name may not state another kind than the one asked for", () => {
   const db = initDb(":memory:");
   const names = { shufersal: "שמן קנולה", rami_levy: "שמן זית" };
