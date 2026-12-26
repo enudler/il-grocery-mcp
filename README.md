@@ -11,6 +11,7 @@ Unofficial. Not affiliated with any supermarket chain.
 - Prices a whole shopping list per chain, with an estimated delivery fee, cheaper same-size or private-label swaps, multi-buy tips, and a split-basket tip when using two stores saves at least ₪25 after delivery fees.
 - Applies a promotion only while it is active (start and end, weekdays, Israel time) and only up to its quantity or redemption limit. When a chain's promotions cannot be downloaded, its old ones are removed, totals use regular prices and the answer says so (`promoWarning`). Promotions taken from another branch's file carry `otherBranchStoreId`.
 - Searches a chain's live online catalog for current price and stock.
+- Never swaps a named kind of oil, rice, milk, flour, coffee or tuna for another (olive oil is not canola, plain milk is cow milk), so the item may show as missing.
 - Reads your orders and delivery slots, and re-prices your last order across all chains.
 - Fills, edits and clears your online cart, books a delivery slot and opens a placed order for editing. These are off unless the server sets `GROCERY_ALLOW_WRITES=true`. It never pays: checkout is a link you open yourself.
 - Keeps a saved weekly list ("staples") and shows which items are on sale today. Each sync also records the price of staple products once a day (kept 180 days), to tell whether a sale is really low.
