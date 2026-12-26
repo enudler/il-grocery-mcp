@@ -53,11 +53,14 @@ export function isPromoActive(promo, now = new Date()) {
   if (promo.startAt && promo.startAt > israelNow) return false;
   if (!promo.days) return true;
   const weekday = new Date(`${israelNow.slice(0, 10)}T00:00:00Z`).getUTCDay();
-  if (!promo.days.includes(String(weekday))) return false;
-  if (!promo.dayHours) return true;
+  const allowed = (day) => promo.days.includes(String(day));
+  if (!promo.dayHours) return allowed(weekday);
   const [from, to] = promo.dayHours.split("-");
+  const end = to.endsWith(":00") ? `${to.slice(0, 5)}:59` : to;
   const time = israelNow.slice(11);
-  return time >= from && time <= (to.endsWith(":00") ? `${to.slice(0, 5)}:59` : to);
+  if (from <= end) return allowed(weekday) && time >= from && time <= end;
+  // The window crosses midnight: after it, the weekday that counts is the one the window opened on.
+  return (time >= from && allowed(weekday)) || (time <= end && allowed((weekday + 6) % 7));
 }
 
 const RESTRICTED_PROMO_RE =
@@ -1170,11 +1173,12 @@ export function computeBestLineTotal(
     if (effPromo.maxQty > 0) caps.push(Math.max(effPromo.maxQty, minQty));
     if (effPromo.redemptionLimit > 0) caps.push(effPromo.redemptionLimit * (minQty >= 1 ? minQty : 1));
     const promoQty = caps.length ? Math.min(qty, ...caps) : qty;
-    let candidate = evalPromoAtQty(effPromo, promoQty, Math.round(unitPrice * promoQty * 100) / 100);
+    const saleCost = evalPromoAtQty(effPromo, promoQty, Math.round(unitPrice * promoQty * 100) / 100);
+    let candidate = saleCost;
     if (candidate !== null && promoQty < qty) candidate = Math.round((candidate + unitPrice * (qty - promoQty)) * 100) / 100;
     if (candidate !== null && candidate > 0 && candidate < bestTotal) {
       bestTotal = candidate;
-      const effDiscPrice = minQty <= 1 ? Math.round((candidate / qty) * 100) / 100 : p.discountedPrice;
+      const effDiscPrice = minQty <= 1 ? Math.round((saleCost / promoQty) * 100) / 100 : p.discountedPrice;
       appliedPromo = {
         description: desc,
         minQty,

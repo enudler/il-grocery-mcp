@@ -55,6 +55,21 @@ test("a weekday sale applies only on its Israel weekday and hours", () => {
   assert.equal(total(friday, 1, "2026-12-24T12:00:00Z"), 10);
 });
 
+test("a weekday window that crosses midnight belongs to the day it opened", () => {
+  const friday = parseOne(`<PromotionDays>6</PromotionDays><PromotionStartHour>22:00:00.000</PromotionStartHour>
+    <PromotionEndHour>02:00:00.000</PromotionEndHour>`);
+  for (const [at, expected] of [
+    ["2026-12-24T23:00:00Z", 10], // Friday 01:00 in Israel: Thursday's window does not exist
+    ["2026-12-25T19:59:00Z", 10], // Friday 21:59
+    ["2026-12-25T20:00:00Z", 6], // Friday 22:00
+    ["2026-12-25T21:59:00Z", 6], // Friday 23:59
+    ["2026-12-25T22:00:00Z", 6], // Saturday 00:00
+    ["2026-12-26T00:00:00Z", 6], // Saturday 02:00
+    ["2026-12-26T00:01:00Z", 10], // Saturday 02:01
+    ["2026-12-26T20:00:00Z", 10], // Saturday 22:00
+  ]) assert.equal(total(friday, 1, at), expected, at);
+});
+
 test("unrecognised start, days and limits leave the promotion unrestricted", (t) => {
   t.mock.method(console, "error", () => {});
   const p = parseOne(
@@ -78,6 +93,14 @@ test("a limit caps the units sold at the sale price", () => {
   assert.equal(total(sale({ discountedPrice: 0, discountedPricePerMida: 6, maxQty: 2 }), 6), 52);
   // Weighted item: nominal MinQty 0.01, limit in kg.
   assert.equal(total(sale({ minQty: 0.01, maxQty: 3, redemptionLimit: 3 }), 4.5), 33);
+});
+
+test("a capped sale reports the price of the capped units, not the average", () => {
+  const apply = (promo) => computeBestLineTotal(10, 6, [promo], { now: new Date("2026-12-25T10:00:00Z") });
+  const one = apply(sale({ maxQty: 1 }));
+  assert.deepEqual([one.lineTotal, one.appliedPromo.discountedPrice, one.appliedPromo.limitQty], [56, 6, 1]);
+  const half = apply(sale({ discountedPrice: 0, discountRate: 50, maxQty: 2 }));
+  assert.deepEqual([half.lineTotal, half.appliedPromo.discountedPrice, half.appliedPromo.limitQty], [50, 5, 2]);
 });
 
 test("limits and future sales reach the basket and the deals list", (t) => {
