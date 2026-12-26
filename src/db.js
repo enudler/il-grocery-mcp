@@ -1501,6 +1501,9 @@ export function computeBestLineTotal(
   return { regularTotal, lineTotal: bestTotal, appliedPromo, ...(stockUpTip ? { stockUpTip } : {}) };
 }
 
+/** The feed row says no size of its own: nothing, or "1 unit". "1 ליטר" is a size. */
+const noQuantity = (r) => !(r.quantity > 1 || (r.quantity > 0 && /ליטר|ק["״]?ג/.test(r.unit_qty ?? "")));
+
 /**
  * Relevance-ranked product search by barcode or Hebrew/English query across all synced chains.
  */
@@ -1924,12 +1927,15 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
     }
 
     const groups = new Map();
+    const namedPacks = measurable.map((e) => extractQuerySize(e.r.name)).filter((s) => s?.explicitMultipack && s.perUnit > 0);
     for (const { r, normUnit: u } of measurable) {
       const key = `${u.baseKind}:${Math.round(u.baseSize)}`;
       const g = groups.get(key) ?? { count: 0, sample: u, hasMultipack: false, hasExplicitMultipack: false, named: 0 };
       g.count += 1;
       const stated = extractQuerySize(r.name);
-      if (stated?.kind === u.baseKind && Math.round(stated.size) === Math.round(u.baseSize)) g.named += 1;
+      // With no quantity, "330 מל" beside another chain's "6*330" is one can, not a vote against the pack.
+      const oneCan = noQuantity(r) && !stated?.isMultipack && namedPacks.some((p) => p.kind === stated?.kind && p.perUnit === stated.size);
+      if (!oneCan && stated?.kind === u.baseKind && Math.round(stated.size) === Math.round(u.baseSize)) g.named += 1;
       if (u.isMultipack) g.hasMultipack = true;
       if (u.explicitMultipack) g.hasExplicitMultipack = true;
       groups.set(key, g);
@@ -2029,10 +2035,11 @@ export function searchProducts(db, query, { chain, limit = 15, includeClubPromos
       // A chain's own clear size is never overridden by another chain's.
       const stated = rowIsWeighted ? null : extractQuerySize(r.name);
       // "330 מל" at a chain whose quantity is that of the 6*330 another chain names is the size of one can.
+      // With no quantity in the feed, the one can is all the row itself says.
       const onePiece =
         stated &&
         !stated.isMultipack &&
-        near(normUnit.baseSize, consensus.baseSize) &&
+        (noQuantity(r) || near(normUnit.baseSize, consensus.baseSize)) &&
         packs.some((p) => p.kind === stated.kind && near(p.perUnit, stated.size) && near(p.size, consensus.baseSize));
       const ownSize =
         !onePiece && stated && isMeasurableKind(stated.kind) && stated.size > 0 && !near(stated.size, consensus.baseSize)
@@ -2524,6 +2531,7 @@ export function preferPlain(items, isExtra) {
 /** Searches that find the noun however a chain writes it. */
 function nounTerms(noun) {
   if (noun === "תפוחי אדמה") return [noun, "תפוח אדמה"];
+  if (noun === "נייר כסף") return [noun, "רדיד אלומיניום", "נייר אלומיניום"];
   if (noun === "נוזל כלים") return [noun, "סבון כלים", "נוזל לכלים"];
   return [...new Set([noun, ...wordForms(noun).map(lastFinal)])];
 }
@@ -2746,7 +2754,8 @@ export function compareBasket(
     const isCategoryCompatible = (cand, chainKey = null) => {
       if (isBarcodeReq && cand.barcode === rawQuery) return true;
       if (chainSpecificPlu) return false;
-      const candNorm = normalizeText(cand.name || "");
+      // A synonym ("רדיד אלומיניום" for "נייר כסף") shares no word with the query until written the same way.
+      const candNorm = canonText(cand.name || "");
       const padded = ` ${candNorm} `;
       if (swapHardBlock.some((w) => padded.includes(` ${w} `))) return false;
       if (!sourceWantsSmoked && SMOKED_QUAL_RE.test(candNorm)) return false;
