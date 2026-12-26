@@ -121,3 +121,75 @@ test("limits and future sales reach the basket and the deals list", (t) => {
   assert.equal(lineTotal(), 36);
   assert.equal(findDeals(db).length, 1);
 });
+
+test("deals without a query look past more than 2000 useless promotions", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-25T10:00:00Z") }); // a Friday
+  const db = initDb(":memory:");
+  assert.deepEqual(findDeals(db), []);
+
+  const barcode = "7290000000001";
+  const chains = ["rami_levy", "shufersal"];
+  for (const chain of chains) {
+    upsertChainPrices(db, { chain, storeId: "001", fileName: "f", items: [{ barcode, name: "חלב", price: 10 }] });
+  }
+  // All of these sorted before any real deal: coupons first, then the highest discount rate.
+  const kinds = [
+    { description: "הנחת עובד" },
+    { description: "מוצר במתנה" },
+    { days: "0" },
+    { discountedPrice: 10 },
+    { discountedPrice: 0.4 },
+  ];
+  const useless = Array.from({ length: 2500 }, (_, i) =>
+    sale({ promoId: `u${i}`, discountRate: 100, isCoupon: i % 2, ...kinds[i % kinds.length] }));
+  const load = (chain, real) => upsertChainPromos(db, { chain, promos: [...useless, ...real] });
+  for (const chain of chains) load(chain, []);
+  assert.deepEqual(findDeals(db), []);
+
+  const real = (promoId, over) => sale({ promoId, description: promoId, discountRate: 1, ...over });
+  load("rami_levy", [
+    real("half", { discountedPrice: 5 }),
+    real("fifth", { discountedPrice: 8 }),
+    real("fifth for two", { minQty: 2, discountedPrice: 8 }),
+    real("coupon", { discountedPrice: 9, isCoupon: 1 }),
+    real("club", { discountedPrice: 7, clubOnly: 1 }),
+  ]);
+  load("shufersal", [real("other chain", { discountedPrice: 4 })]);
+
+  const names = (opts) => findDeals(db, opts).map((d) => d.description);
+  assert.deepEqual(names(), ["other chain", "half", "club", "fifth for two", "fifth", "coupon"]);
+  assert.deepEqual(names({ chain: "rami_levy" }), ["half", "club", "fifth for two", "fifth", "coupon"]);
+  assert.deepEqual(names({ limit: 2 }), ["other chain", "half"]);
+  assert.deepEqual(names({ couponsOnly: true }), ["coupon"]);
+  assert.deepEqual(names({ includeClubPromos: false }), ["other chain", "half", "fifth for two", "fifth", "coupon"]);
+  // A query still ranks only the first 2000 rows in the old order.
+  assert.deepEqual(names({ query: "חלב" }), []);
+});
+
+test("a weekday sale that crosses midnight still applies on its last night", () => {
+  const header = ({ days = "6", endDate = "2026-12-25", from = "22:00", to = "02:00" } = {}) =>
+    (days ? `<PromotionDays>${days}</PromotionDays>` : "") +
+    (from ? `<PromotionStartHour>${from}:00.000</PromotionStartHour>` : "") +
+    (to ? `<PromotionEndHour>${to}:00.000</PromotionEndHour>` : "") +
+    `<PromotionEndDate>${endDate}</PromotionEndDate>`;
+  const last = parseOne(header());
+  assert.equal(last.endDate, "2026-12-26T02:00:00");
+  for (const [at, expected] of [
+    ["2026-12-25T20:00:00Z", 6], // Friday 22:00 in Israel
+    ["2026-12-25T21:59:00Z", 6], // Friday 23:59
+    ["2026-12-25T23:00:00Z", 6], // Saturday 01:00
+    ["2026-12-26T00:01:00Z", 10], // Saturday 02:01
+    ["2026-12-26T20:00:00Z", 10], // Saturday 22:00
+  ]) assert.equal(total(last, 1, at), expected, at);
+  // A sync during the last night keeps the sale.
+  assert.equal(parsePromoXml(xml(header()), new Date("2026-12-25T23:00:00Z")).length, 1);
+
+  assert.equal(parseOne(header({ endDate: "2026-12-31" })).endDate, "2027-01-01T02:00:00");
+  for (const [over, expected] of [
+    [{ days: "" }, "2026-12-25T02:00:00"],
+    [{ from: "12:00", to: "16:00" }, "2026-12-25T16:00:00"],
+    [{ from: "" }, "2026-12-25T02:00:00"],
+    [{ to: "" }, "2026-12-25"],
+    [{ endDate: "2026-13-45" }, "2026-13-45T02:00:00"],
+  ]) assert.equal(parseOne(header(over)).endDate, expected, JSON.stringify(over));
+});

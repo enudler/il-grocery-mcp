@@ -19,10 +19,17 @@ const ilDateTimeFmt = new Intl.DateTimeFormat("en-CA", {
   hour12: false,
 });
 
+// Scoring deals asks for the same instant once or more per promotion, and formatting it is slow.
+let lastInstant;
+let lastIsraelIso;
+
 export function getIsraelDateTimeIso(now = new Date()) {
+  if (now.getTime() === lastInstant) return lastIsraelIso;
   const parts = Object.fromEntries(ilDateTimeFmt.formatToParts(now).map((p) => [p.type, p.value]));
   const hour = String(Number(parts.hour) % 24).padStart(2, "0");
-  return `${parts.year}-${parts.month}-${parts.day}T${hour}:${parts.minute}:${parts.second}`;
+  lastInstant = now.getTime();
+  lastIsraelIso = `${parts.year}-${parts.month}-${parts.day}T${hour}:${parts.minute}:${parts.second}`;
+  return lastIsraelIso;
 }
 
 export function isPromoExpired(endDate, now = new Date()) {
@@ -2918,7 +2925,7 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
     params.push(chain);
   }
   const now = new Date();
-  // Keep future sales from filling the LIMIT below.
+  // Keep future sales from filling the query's LIMIT below.
   where.push("(pr.start_at = '' OR pr.start_at <= ?)");
   params.push(getIsraelDateTimeIso(now));
   if (couponsOnly) where.push("pr.is_coupon = 1");
@@ -2931,6 +2938,13 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
     }
   }
 
+  // Only the scoring below knows which rows are real deals, so without a query every row is scored:
+  // a limit in SQL can be filled entirely by rows that are then thrown away.
+  const order = norm
+    ? `ORDER BY pr.is_coupon DESC, pr.discount_rate DESC, (CASE WHEN pr.min_qty <= 1 AND pr.discounted_price > 0 THEN (p.price - pr.discounted_price) / p.price ELSE 0 END) DESC
+    LIMIT 2000`
+    : "ORDER BY pr.chain, pr.barcode, pr.promo_id";
+
   const sql = `
     SELECT pr.chain, pr.barcode, pr.description, pr.min_qty, pr.discounted_price, pr.discounted_price_per_mida,
            pr.discount_rate, pr.reward_type, pr.club_only, pr.is_coupon, pr.min_purchase_amt, pr.end_date,
@@ -2940,12 +2954,11 @@ export function findDeals(db, { query = "", chain, couponsOnly = false, includeC
     JOIN prices p ON p.chain = pr.chain AND p.barcode = pr.barcode
     LEFT JOIN sync_meta m ON m.chain = pr.chain
     ${where.length ? "WHERE " + where.join(" AND ") : ""}
-    ORDER BY pr.is_coupon DESC, pr.discount_rate DESC, (CASE WHEN pr.min_qty <= 1 AND pr.discounted_price > 0 THEN (p.price - pr.discounted_price) / p.price ELSE 0 END) DESC
-    LIMIT 2000
+    ${order}
   `;
-  const rows = db.prepare(sql).all(...params);
   const scored = [];
-  for (const r of rows) {
+  // Iterate so that the rows of every stored promotion are not all held at once.
+  for (const r of db.prepare(sql).iterate(...params)) {
     const qty = r.min_qty > 0 ? r.min_qty : 1;
     const promoObj = {
       description: r.description,

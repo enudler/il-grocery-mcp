@@ -25,6 +25,7 @@ assumed to match the other Cerberus chains and is unverified.
 - **Hours:** without `PromotionDays` they bound the whole period. With `PromotionDays` they are read as a window
   repeated on each of those days (the Carrefour sample starts on a Sunday at 12:00 but applies on day `6`).
   A window that ends before it starts (`22:00`-`02:00`) crosses midnight and belongs to the day it opened; none was seen.
+  When such a window has an end date without a time, the sale ends the day after that date, at the end hour.
 - **`MaxQty`** counts units (kg for weighted items): descriptions such as "מוגבל ל3" carry `MaxQty` 3.
 - **`RedemptionLimit`** counts redemptions: Hazi Hinam "2 ק"ג ב 50" has `MinQty` 2, `RedemptionLimit` 4, `MaxQty` 8.
   Weighted items in Rami Levy and Carrefour have a nominal `MinQty` of `0.010`; there the limit equals `MaxQty`, so a
